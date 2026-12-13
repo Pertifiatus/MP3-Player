@@ -101,8 +101,9 @@ def status_frame(*, battery_pct, wifi, bt, wifi_cue, bt_cue, tilt, mode_cue, now
     bcolor = BATTERY_LOW_COLOR if battery_pct is not None and battery_pct <= BATTERY_LOW_PCT else BATTERY_COLOR
     for i in range(battery_leds(battery_pct)):
         frame[i] = _scale(bcolor, tilt)
-    if mode_cue and mode_cue[1] > 0:
-        frame[:4] = [_scale(MODE_COLORS[mode_cue[0]], mode_cue[1])] * 4
+    mode_color = MODE_COLORS.get(mode_cue[0]) if mode_cue else None
+    if mode_color and mode_cue[1] > 0:
+        frame[:4] = [_scale(mode_color, mode_cue[1])] * 4
     for idx, state, cue, color in ((4, wifi, wifi_cue, WIFI_COLOR), (5, bt, bt_cue, BT_COLOR)):
         if state != "off":
             level = max(cue, tilt) * (pulse_level(now) if state == "connecting" else 1.0)
@@ -120,6 +121,7 @@ def write_status(status, path=STATUS_PATH):
 def read_status(path=STATUS_PATH):
     try:
         with open(path) as f:
-            return json.load(f)
+            data = json.load(f)
     except (OSError, ValueError):
         return dict(DEFAULT_STATUS)
+    return {**DEFAULT_STATUS, **data} if isinstance(data, dict) else dict(DEFAULT_STATUS)

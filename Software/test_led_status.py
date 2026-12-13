@@ -62,6 +62,12 @@ def test_status_frame_mode_cue_overrides_battery_leds():
     assert f[:4] == [(255, 204, 0)] * 4
 
 
+def test_status_frame_unknown_mode_cue_ignored():
+    f = status_frame(battery_pct=100, wifi="off", bt="off", wifi_cue=0.0, bt_cue=0.0,
+                     tilt=1.0, mode_cue=("bogus", 1.0), now=0.0)
+    assert f[:4] == [(0, 200, 90)] * 4
+
+
 def test_status_frame_low_battery_red():
     f = status_frame(battery_pct=20, wifi="off", bt="off", wifi_cue=0.0, bt_cue=0.0,
                      tilt=1.0, mode_cue=None, now=0.0)
@@ -75,6 +81,9 @@ def test_read_status_survives_missing_and_garbage():
     assert read_status(p) == DEFAULT_STATUS
     open(p, "w").write("{half")
     assert read_status(p) == DEFAULT_STATUS
+    for junk in ("[]", "{}", "null", "5"):
+        open(p, "w").write(junk)
+        assert read_status(p) == DEFAULT_STATUS
     write_status({"wifi": "connected", "bt": "off", "mode_cue": None}, p)
     assert read_status(p)["wifi"] == "connected"
 
