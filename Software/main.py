@@ -22,6 +22,7 @@ from qmi8658 import QMI8658, orientation, magnitude, SHAKE_THRESHOLD_G
 from max17048 import MAX17048
 from rt9466 import RT9466
 import charge_control
+import led_status
 
 # Real per-frame cost measured on-device: ~83ms (37ms render + 46ms SPI push,
 # see journalctl -u mp3player.service). The previous 250ms value was an
@@ -56,7 +57,10 @@ def init_display():
     backlight.value = True
     spi = board.SPI()
     display_bus = fourwire.FourWire(
-        spi, command=board.D24, chip_select=board.CE0, reset=board.D25, baudrate=24000000
+        # chip_select=None: the spi0 kernel driver already owns GPIO8 as its CS
+        # ("spi0 CS0" in gpioinfo) and toggles it per transfer - claiming it
+        # again here fails with EBUSY on current kernels.
+        spi, command=board.D24, chip_select=None, reset=board.D25, baudrate=24000000
     )
     # adafruit_gc9a01a.GC9A01A(...) runs the chip's power-on/gamma/sleep-out/
     # COLMOD/MADCTL init sequence over display_bus - that's the only thing it's
@@ -399,14 +403,6 @@ class PlaybackSync:
             np.position = pos
 
 
-# Colors for the knob's skip<->volume mode-change LED cue (main board LED index
-# 4, see led_service.py) - yellow/2s entering volume mode, a quick blue blip
-# back to skip. Matches ui_state.ENCODER_MODE_* semantics, not a UI palette
-# constant, so it lives here next to the code that fires it.
-_MODE_CUE_VOLUME = ([255, 204, 0], 2.0)
-_MODE_CUE_SKIP = ([10, 132, 255], 0.6)
-
-
 def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, knob_held, knob_rotated_while_held):
     screen = state.screen
 
@@ -466,8 +462,7 @@ def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, kno
     if event["type"] == "button_up" and event["name"] == "knob":
         if screen == ui_state.SCREEN_PLAYING and state.now_playing and not knob_rotated_while_held:
             new_mode = state.now_playing.toggle_encoder_mode()
-            color, duration = (_MODE_CUE_VOLUME if new_mode == ui_state.ENCODER_MODE_VOLUME else _MODE_CUE_SKIP)
-            state.settings.set("led", "indicator", {"color": color, "duration": duration, "ts": time.time()})
+            state.led_mode_cue = {"mode": new_mode, "ts": time.time()}
             return True
         return False
 
@@ -685,9 +680,29 @@ def main():
     last_seen_bt_connected = state.bt_connected
     knob_held = False
     knob_rotated_while_held = False
+    last_led_status = None
+    led_write_failed = False
 
     while True:
         loop_start = time.monotonic()
+        led_status_now = {
+            "wifi": led_status.wireless_status(
+                settings.get("connectivity", "wifi"), state.wifi_connected,
+                state.wifi_connect_status == "connecting"),
+            "bt": led_status.wireless_status(
+                settings.get("connectivity", "bluetooth"), state.bt_connected,
+                state.qc_phase == "connecting" or state.bt_pair_status == "pairing"
+                or state.bt_action_status == "working"),
+            "mode_cue": state.led_mode_cue,
+        }
+        if led_status_now != last_led_status:
+            try:
+                led_status.write_status(led_status_now)
+                last_led_status = led_status_now
+            except OSError as e:
+                if not led_write_failed:  # log once, not every loop
+                    print(f"LED-Status nicht schreibbar: {e}", flush=True)
+                    led_write_failed = True
         dirty = False
         poll_start = loop_start
         for event in buttons.poll():

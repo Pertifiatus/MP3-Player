@@ -243,6 +243,7 @@ class UIState:
         self.charging = False  # set by main.py from RT9466.read_status() == "charging"
         self.battery_watts = None  # approx. charge power (VCELL * commanded ICHG), only while charging
         self.battery_eta_min = None  # smoothed estimated minutes remaining, only while NOT charging
+        self.led_mode_cue = None  # {"mode", "ts"}, published to the LED service by main.py
         self.wifi_connected = False  # set by main.py from connectivity.wifi_known_connections()
         self.bt_connected = False  # set by main.py from connectivity.bluetooth_known_devices()
 
