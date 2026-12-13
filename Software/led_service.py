@@ -1,63 +1,72 @@
-"""Standalone LED service - watches settings.json and drives the SK6812 strip.
+"""Standalone LED service - drives the 9-LED SK6812 chain at ~50 Hz.
 
-Runs SEPARATELY from main.py (which stays a normal user process for the display/
-buttons/IMU) because neopixel/rpi_ws281x needs PWM+DMA hardware access, which
-needs root. Run this with sudo (or set up a systemd unit that runs as root):
+Runs SEPARATELY from main.py (a normal user process) because neopixel/rpi_ws281x
+needs PWM+DMA hardware access, which needs root:
 
     sudo python3 led_service.py
 
-main.py never touches the LEDs directly - it only writes to settings.json (via
-Settings.set()), and this service picks up the change within POLL_INTERVAL_S.
-
-Also handles one-shot "indicator" flashes (see main.py's encoder-knob skip/
-volume mode toggle on the Playing screen): main.py writes
-settings["led"]["indicator"] = {"color": [r,g,b], "duration": s, "ts": <time.time()>}
-and this service runs LEDController.flash_indicator() once per distinct `ts`
-it sees. POLL_INTERVAL_S is short specifically so that cue feels immediate
-rather than laggy - the file read itself is cheap either way.
+LEDs 0-5 are status LEDs (battery x4, WiFi, Bluetooth), rendered by
+led_status.status_frame(): dark by default, shown by tilting the device (IMU
+gesture), plus short fades on WiFi/BT changes and on the knob-mode cue.
+main.py publishes wifi/bt/mode_cue via /dev/shm (led_status.read_status).
+LEDs 6-8 (BUTTON_LEDS) follow the off/static/battery mode from settings.json
+(re-read every SETTINGS_INTERVAL_S). Brightness (1-5) scales everything.
 """
 import time
 
 from led_control import LEDController, COLOR_PRESETS, MODE_OFF, MODE_STATIC, MODE_BATTERY
+from led_status import read_status, status_frame, tilt_deg, tilt_level, cue_level, TiltGate
 from max17048 import MAX17048
 from settings import Settings
 
-POLL_INTERVAL_S = 0.1
+LOOP_S = 0.02
+SETTINGS_INTERVAL_S = 0.1
+SOC_INTERVAL_S = 5.0
+EMA_ALPHA = 0.2
+_BLACK = (0, 0, 0)
 
 _gauge = MAX17048()
 
 
 def read_battery_pct():
-    """Reads SOC from the MAX17048 fuel gauge. Returns None on I2C failure, battery mode
-    then falls back to a dim static accent color so it's at least visibly "on" instead of
-    silently doing nothing."""
+    """SOC from the MAX17048 fuel gauge, or None on I2C failure."""
     try:
         return _gauge.read_soc_pct()
     except OSError:
         return None
 
 
-# ponytail: indicator-flash cue disabled, upgrade path in NOTES_FOR_PER.md
-# ("LED-Indicator-Flash uebergangsweise deaktiviert", 17.09.2026) - only 3 LEDs
-# are wired right now (see led_control.py), all 3 already dedicated to
-# Play/Pause/Shuffle/Stop, so there's no free "5th LED" left for this cue.
-# Re-enable (see the commented block below) once more LEDs are soldered, or a
-# free index is chosen among the 3 that exist.
-# INDICATOR_LED_INDEX = 4
+def _open_imu():
+    try:
+        from qmi8658 import QMI8658
+        return QMI8658()
+    except Exception:  # no IMU / import / I2C init failure -> tilt stays 0
+        return None
 
 
 def main():
     leds = LEDController()
-    last_state = None
-    last_indicator_ts = None
+    imu = _open_imu()
+    gate = TiltGate()
+    ema = None            # smoothed accel (x, y, z)
+    battery_pct = None
+    last_soc = last_cfg = -1e9
+    led = {"enabled": True, "mode": "static", "color_index": 0, "brightness": 3}
+    status = read_status()
+    prev = (status["wifi"], status["bt"])   # first read is a baseline, not a change
+    cue_start = {"wifi": None, "bt": None}
+    cue = status.get("mode_cue")
+    last_ts = cue.get("ts") if isinstance(cue, dict) else None  # pre-existing cue never plays
+    mode_start = None
 
     while True:
-        settings = Settings()  # cheap: just re-reads the small JSON file
-        led = settings.data["led"]
-        state = (led["enabled"], led["mode"], led["color_index"], led["brightness"])
+        t0 = time.monotonic()
+        now = t0
 
-        if state != last_state:
-            last_state = state
+        if now - last_cfg >= SETTINGS_INTERVAL_S:
+            last_cfg = now
+            led = Settings().data["led"]
+            status = read_status()
             leds.brightness = led["brightness"]
             if not led["enabled"]:
                 leds.mode = MODE_OFF
@@ -67,19 +76,52 @@ def main():
                 leds.mode = MODE_STATIC
                 leds.color = COLOR_PRESETS[led["color_index"]]
 
-        battery_pct = read_battery_pct() if leds.mode == MODE_BATTERY else None
+            for k, state in zip(("wifi", "bt"), (status["wifi"], status["bt"])):
+                if state != prev[0 if k == "wifi" else 1]:
+                    cue_start[k] = now
+            prev = (status["wifi"], status["bt"])
+
+            cue = status.get("mode_cue")
+            if isinstance(cue, dict) and cue.get("ts") != last_ts:
+                last_ts = cue.get("ts")
+                mode_start = now
+
+        if now - last_soc >= SOC_INTERVAL_S:
+            last_soc = now
+            pct = read_battery_pct()
+            if pct is not None:  # keep old value on I2C error
+                battery_pct = pct
+
+        tilt = 0.0
+        if imu is not None:
+            try:
+                a = imu.read_accel_g()
+                ema = tuple(a) if ema is None else tuple(e + EMA_ALPHA * (v - e) for e, v in zip(ema, a))
+            except OSError:
+                pass  # keep last smoothed value
+            if ema is not None:
+                tilt = gate.update(tilt_level(tilt_deg(ema)), now)
+
         if leds.mode == MODE_BATTERY and battery_pct is None:
             leds.mode = MODE_STATIC
             leds.color = (40, 40, 40)  # dim grey: "on but no battery data yet"
 
+        if not led["enabled"]:
+            frame = [_BLACK] * 6
+        else:
+            mode_cue = None
+            if mode_start is not None and isinstance(cue, dict):
+                mode_cue = (cue.get("mode"), cue_level(now - mode_start))
+            frame = status_frame(
+                battery_pct=battery_pct, wifi=status["wifi"], bt=status["bt"],
+                wifi_cue=cue_level(now - cue_start["wifi"]) if cue_start["wifi"] is not None else 0.0,
+                bt_cue=cue_level(now - cue_start["bt"]) if cue_start["bt"] is not None else 0.0,
+                tilt=tilt, mode_cue=mode_cue, now=now)
+            frame = [leds._apply_brightness(c) for c in frame]  # scale once, here
+        leds.set_status(frame)
         leds.refresh(battery_pct=battery_pct)
 
-        # indicator = led.get("indicator")
-        # if indicator and indicator["ts"] != last_indicator_ts:
-        #     last_indicator_ts = indicator["ts"]
-        #     leds.flash_indicator(INDICATOR_LED_INDEX, tuple(indicator["color"]), indicator["duration"])
-
-        time.sleep(POLL_INTERVAL_S)
+        time.sleep(max(0.0, LOOP_S - (time.monotonic() - t0)))
 
 
 if __name__ == "__main__":
