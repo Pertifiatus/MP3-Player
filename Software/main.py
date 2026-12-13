@@ -252,6 +252,7 @@ class StatusWorker:
         while True:
             self.state.wifi_connected = any(n["connected"] for n in connectivity.wifi_known_connections())
             self.state.bt_connected = any(d["connected"] for d in connectivity.bluetooth_known_devices())
+            self.state.status_polled = True
             time.sleep(STATUS_POLL_INTERVAL)
 
 
@@ -624,13 +625,16 @@ def main():
     screen_off = False
     led_enabled_before_off = None
 
-    def sleep_screen():
+    def sleep_screen(disable_leds=False):
+        # auto-sleep only darkens the backlight (status LEDs/tilt gesture stay
+        # active); only the power-button short press ("LED aus") disables LEDs
         nonlocal screen_off, led_enabled_before_off
         if screen_off:
             return
         screen_off = True
-        led_enabled_before_off = settings.get("led", "enabled")
-        settings.set("led", "enabled", False)
+        if disable_leds:
+            led_enabled_before_off = settings.get("led", "enabled")
+            settings.set("led", "enabled", False)
         backlight.value = False
 
     def wake_screen():
@@ -638,7 +642,9 @@ def main():
         if not screen_off:
             return
         screen_off = False
-        settings.set("led", "enabled", True if led_enabled_before_off is None else led_enabled_before_off)
+        if led_enabled_before_off is not None:
+            settings.set("led", "enabled", led_enabled_before_off)
+            led_enabled_before_off = None
         backlight.value = True
 
     try:
@@ -695,7 +701,7 @@ def main():
                 or state.bt_action_status == "working"),
             "mode_cue": state.led_mode_cue,
         }
-        if led_status_now != last_led_status:
+        if state.status_polled and led_status_now != last_led_status:
             try:
                 led_status.write_status(led_status_now)
                 last_led_status = led_status_now
@@ -751,7 +757,7 @@ def main():
             if screen_off:
                 wake_screen()
             else:
-                sleep_screen()
+                sleep_screen(disable_leds=True)
             dirty = True
         poll_ms = (time.monotonic() - poll_start) * 1000
 

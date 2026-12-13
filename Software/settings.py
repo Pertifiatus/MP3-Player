@@ -57,8 +57,10 @@ class Settings:
         return {k: dict(v) for k, v in DEFAULTS.items()}
 
     def save(self):
-        with open(self._path, "w") as f:
+        tmp = self._path + ".tmp"  # atomic: led_service reads this file 10x/s
+        with open(tmp, "w") as f:
             json.dump(self.data, f, indent=2)
+        os.replace(tmp, self._path)
 
     def get(self, category, key):
         return self.data[category][key]

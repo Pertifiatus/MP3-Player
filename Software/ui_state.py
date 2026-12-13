@@ -246,6 +246,7 @@ class UIState:
         self.led_mode_cue = None  # {"mode", "ts"}, published to the LED service by main.py
         self.wifi_connected = False  # set by main.py from connectivity.wifi_known_connections()
         self.bt_connected = False  # set by main.py from connectivity.bluetooth_known_devices()
+        self.status_polled = False  # True once StatusWorker finished its first poll (no LED status before that)
 
         # Persisted separately from every other settings.json value (see
         # _load_last_played()/_set_last_played() below) - needed so Home's

@@ -53,7 +53,7 @@ def main():
     last_soc = last_cfg = -1e9
     led = {"enabled": True, "mode": "static", "color_index": 0, "brightness": 3}
     status = read_status()
-    prev = (status["wifi"], status["bt"])   # first read is a baseline, not a change
+    prev = {"wifi": status["wifi"], "bt": status["bt"]}   # first read is a baseline, not a change
     cue_start = {"wifi": None, "bt": None}
     cue = status.get("mode_cue")
     last_ts = cue.get("ts") if isinstance(cue, dict) else None  # pre-existing cue never plays
@@ -76,10 +76,10 @@ def main():
                 leds.mode = MODE_STATIC
                 leds.color = COLOR_PRESETS[led["color_index"]]
 
-            for k, state in zip(("wifi", "bt"), (status["wifi"], status["bt"])):
-                if state != prev[0 if k == "wifi" else 1]:
+            for k in ("wifi", "bt"):
+                if status[k] != prev[k]:
                     cue_start[k] = now
-            prev = (status["wifi"], status["bt"])
+            prev = {"wifi": status["wifi"], "bt": status["bt"]}
 
             cue = status.get("mode_cue")
             if isinstance(cue, dict) and cue.get("ts") != last_ts:
@@ -110,7 +110,7 @@ def main():
             frame = [_BLACK] * 6
         else:
             mode_cue = None
-            if mode_start is not None and isinstance(cue, dict):
+            if mode_start is not None and isinstance(cue, dict) and isinstance(cue.get("mode"), str):
                 mode_cue = (cue.get("mode"), cue_level(now - mode_start))
             frame = status_frame(
                 battery_pct=battery_pct, wifi=status["wifi"], bt=status["bt"],
