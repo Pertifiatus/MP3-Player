@@ -1,0 +1,92 @@
+"""Pure-logic tests for led_status - no hardware needed. Run: python test_led_status.py"""
+from led_status import (battery_leds, tilt_deg, tilt_level, cue_level, wireless_status, TiltGate,
+                        status_frame, read_status, write_status, DEFAULT_STATUS)
+
+
+def test_battery_leds():
+    assert [battery_leds(p) for p in (None, 0, 1, 25, 26, 50, 51, 76, 100)] == [0, 0, 1, 1, 2, 2, 3, 4, 4]
+
+
+def test_tilt_deg_and_level():
+    assert abs(tilt_deg((0, 0, 1), up=(0, 0, 1)) - 90) < 0.01
+    assert abs(tilt_deg((1, 0, 0), up=(0, 0, 1)) - 0) < 0.01
+    assert tilt_level(90) == 1.0 and tilt_level(60) == 1.0
+    assert tilt_level(20) == 0.0 and tilt_level(-30) == 0.0
+    assert abs(tilt_level(40) - 0.5) < 1e-9
+
+
+def test_cue_level_envelope():
+    assert cue_level(-0.1) == 0.0
+    assert abs(cue_level(0.075) - 0.5) < 1e-9
+    assert cue_level(0.15) == 1.0 and cue_level(2.15) == 1.0
+    assert abs(cue_level(2.65) - 0.5) < 1e-9
+    assert cue_level(3.15) == 0.0
+
+
+def test_wireless_status():
+    assert wireless_status(False, True, True) == "off"
+    assert wireless_status(True, False, True) == "connecting"
+    assert wireless_status(True, True, False) == "connected"
+    assert wireless_status(True, False, False) == "off"
+
+
+def test_tilt_gate_needs_1s_hold_then_follows_level_until_zero():
+    g = TiltGate()
+    assert g.update(1.0, 0.0) == 0.0
+    assert g.update(0.6, 0.5) == 0.0          # dip below full before 1s resets the hold timer
+    assert g.update(1.0, 0.6) == 0.0          # hold restarts here
+    assert g.update(1.0, 1.59) == 0.0         # not yet 1s
+    assert g.update(1.0, 1.6) == 0.0          # just triggered: fade-in starts at 0
+    assert g.update(1.0, 1.75) == 1.0         # fade-in (0.15s) done
+    assert abs(g.update(0.5, 2.0) - 0.5) < 1e-9  # follows tilt, no re-trigger needed
+    assert g.update(0.0, 2.1) == 0.0          # hits 0 -> deactivates
+    assert g.update(0.5, 2.2) == 0.0          # needs a new 1s hold
+
+
+def test_status_frame_tilt_shows_battery_and_wireless():
+    f = status_frame(battery_pct=60, wifi="connected", bt="off", wifi_cue=0.0, bt_cue=0.0,
+                     tilt=1.0, mode_cue=None, now=0.0)
+    assert f[:4] == [(0, 200, 90)] * 3 + [(0, 0, 0)]
+    assert f[4] == (51, 225, 176) and f[5] == (0, 0, 0)
+
+
+def test_status_frame_battery_hidden_without_tilt_but_wireless_cue_shows():
+    f = status_frame(battery_pct=100, wifi="off", bt="connected", wifi_cue=0.0, bt_cue=1.0,
+                     tilt=0.0, mode_cue=None, now=0.0)
+    assert f[:5] == [(0, 0, 0)] * 5 and f[5] == (47, 140, 255)
+
+
+def test_status_frame_mode_cue_overrides_battery_leds():
+    f = status_frame(battery_pct=10, wifi="off", bt="off", wifi_cue=0.0, bt_cue=0.0,
+                     tilt=1.0, mode_cue=("volume", 1.0), now=0.0)
+    assert f[:4] == [(255, 204, 0)] * 4
+
+
+def test_status_frame_low_battery_red():
+    f = status_frame(battery_pct=20, wifi="off", bt="off", wifi_cue=0.0, bt_cue=0.0,
+                     tilt=1.0, mode_cue=None, now=0.0)
+    assert f[0] == (220, 60, 40)
+
+
+def test_read_status_survives_missing_and_garbage():
+    import tempfile, os
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "s.json")
+    assert read_status(p) == DEFAULT_STATUS
+    open(p, "w").write("{half")
+    assert read_status(p) == DEFAULT_STATUS
+    write_status({"wifi": "connected", "bt": "off", "mode_cue": None}, p)
+    assert read_status(p)["wifi"] == "connected"
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("OK  ", name)
+            except Exception as e:
+                failed += 1
+                print("FAIL", name, repr(e))
+    raise SystemExit(1 if failed else 0)

@@ -1,0 +1,125 @@
+"""Pure status-LED logic (no hardware): which of the 6 front LEDs show what.
+Index 0-3 battery, 4 WiFi, 5 Bluetooth. Stdlib only. Constants are tuned on device.
+"""
+import json
+import math
+import os
+
+TILT_FULL_DEG = 60.0     # tilt >= this -> full brightness
+TILT_ZERO_DEG = 20.0     # tilt <= this -> off
+TILT_HOLD_S = 1.0        # hold full tilt this long to trigger
+FADE_IN_S = 0.15
+HOLD_S = 2.0
+FADE_OUT_S = 1.0
+PULSE_PERIOD_S = 1.5
+
+WIFI_COLOR = (51, 225, 176)
+BT_COLOR = (47, 140, 255)
+BATTERY_COLOR = (0, 200, 90)
+BATTERY_LOW_COLOR = (220, 60, 40)
+BATTERY_LOW_PCT = 25
+MODE_COLORS = {"volume": (255, 204, 0), "skip": (10, 132, 255)}
+
+UP_VECTOR = (0.0, 0.0, 1.0)  # placeholder, calibrated on device
+STATUS_PATH = "/dev/shm/mp3player_leds.json"
+DEFAULT_STATUS = {"wifi": "off", "bt": "off", "mode_cue": None}
+
+_BLACK = (0, 0, 0)
+
+
+def battery_leds(pct):
+    if pct is None or pct <= 0:
+        return 0
+    return min(4, math.ceil(pct / 25))
+
+
+def tilt_deg(accel, up=UP_VECTOR):
+    na = math.sqrt(sum(a * a for a in accel))
+    nu = math.sqrt(sum(u * u for u in up))
+    if na == 0 or nu == 0:
+        return 0.0
+    cos = sum(a * u for a, u in zip(accel, up)) / (na * nu)
+    return 90.0 - math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+
+def tilt_level(deg):
+    return max(0.0, min(1.0, (deg - TILT_ZERO_DEG) / (TILT_FULL_DEG - TILT_ZERO_DEG)))
+
+
+def cue_level(elapsed):
+    if elapsed < 0:
+        return 0.0
+    if elapsed < FADE_IN_S:
+        return elapsed / FADE_IN_S
+    t = elapsed - FADE_IN_S - HOLD_S
+    if t <= 1e-9:
+        return 1.0
+    return max(0.0, 1.0 - t / FADE_OUT_S)
+
+
+def pulse_level(t):
+    return 0.5 - 0.5 * math.cos(2 * math.pi * t / PULSE_PERIOD_S)
+
+
+def wireless_status(enabled, connected, connecting):
+    if not enabled:
+        return "off"
+    if connected:
+        return "connected"
+    return "connecting" if connecting else "off"
+
+
+class TiltGate:
+    """Tilt only counts after TILT_HOLD_S at full tilt; then follows level until it hits 0."""
+
+    def __init__(self):
+        self._hold_start = None
+        self._active_since = None
+
+    def update(self, level, now):
+        if level <= 0:
+            self._hold_start = self._active_since = None
+            return 0.0
+        if self._active_since is None:
+            if level < 1.0:
+                self._hold_start = None
+                return 0.0
+            if self._hold_start is None:
+                self._hold_start = now
+            if now - self._hold_start < TILT_HOLD_S - 1e-9:
+                return 0.0
+            self._active_since = now
+        return min(level, round((now - self._active_since) / FADE_IN_S, 9))
+
+
+def _scale(color, level):
+    return tuple(int(round(c * level)) for c in color)
+
+
+def status_frame(*, battery_pct, wifi, bt, wifi_cue, bt_cue, tilt, mode_cue, now):
+    frame = [_BLACK] * 6
+    bcolor = BATTERY_LOW_COLOR if battery_pct is not None and battery_pct <= BATTERY_LOW_PCT else BATTERY_COLOR
+    for i in range(battery_leds(battery_pct)):
+        frame[i] = _scale(bcolor, tilt)
+    if mode_cue and mode_cue[1] > 0:
+        frame[:4] = [_scale(MODE_COLORS[mode_cue[0]], mode_cue[1])] * 4
+    for idx, state, cue, color in ((4, wifi, wifi_cue, WIFI_COLOR), (5, bt, bt_cue, BT_COLOR)):
+        if state != "off":
+            level = max(cue, tilt) * (pulse_level(now) if state == "connecting" else 1.0)
+            frame[idx] = _scale(color, level)
+    return frame
+
+
+def write_status(status, path=STATUS_PATH):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(status, f)
+    os.replace(tmp, path)
+
+
+def read_status(path=STATUS_PATH):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return dict(DEFAULT_STATUS)
