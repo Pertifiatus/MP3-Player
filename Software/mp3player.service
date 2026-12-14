@@ -15,6 +15,11 @@ WorkingDirectory=/home/pkenner/mp3player
 # treats it as instantly finished and skips to the next track, cascading
 # through the whole playlist in under a second.
 Environment=XDG_RUNTIME_DIR=/run/user/1000
+# One SPI transfer per display frame instead of 28 x 4096-byte chunks: each chunk
+# hands the GIL away, and any busy thread then stalled the push from ~46 to ~96 ms
+# (choppy Pixelhaus flights, measured 14.12.2026). Needs the matching kernel
+# buffer: /etc/modprobe.d/spidev.conf "options spidev bufsiz=131072" (setup_pi.sh).
+Environment=SPI_BUFSIZE=131072
 ExecStart=/usr/bin/python3 main.py
 Restart=on-failure
 RestartSec=2

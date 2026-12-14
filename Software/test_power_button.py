@@ -122,6 +122,29 @@ def test_next_press_after_release_works_normally():
         power_button.time.monotonic = original
 
 
+def test_press_held_from_power_on_never_shuts_down():
+    held = _FakePin()
+    held.value = False  # still pressed from the power-on press when main.py starts
+    dio = sys.modules["digitalio"]
+    orig_dio, dio.DigitalInOut = dio.DigitalInOut, lambda pin: held
+    clock = _FakeClock()
+    orig_clock, power_button.time.monotonic = power_button.time.monotonic, clock
+    try:
+        pb = PowerButton()
+        clock.advance(SHUTDOWN_HOLD_S * 3)
+        assert pb.poll() is None
+        held.value = True
+        assert pb.poll() is None  # releasing the boot press is not a short press either
+        held.value = False
+        clock.advance(SHUTDOWN_HOLD_S + 0.1)
+        pb.poll()
+        clock.advance(SHUTDOWN_HOLD_S + 0.1)
+        assert pb.poll() == "shutdown"  # a fresh hold after release still works
+    finally:
+        dio.DigitalInOut = orig_dio
+        power_button.time.monotonic = orig_clock
+
+
 def test_low_battery_fires_only_after_debounce():
     m = LowBatteryMonitor()
     assert m.update(LOW_BATTERY_SHUTDOWN_V, False, 100.0) is False  # at the threshold counts, timer starts

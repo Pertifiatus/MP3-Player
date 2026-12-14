@@ -20,9 +20,9 @@ BATTERY_LOW_COLOR = (220, 60, 40)
 BATTERY_LOW_PCT = 25
 MODE_COLORS = {"volume": (255, 204, 0), "skip": (10, 132, 255)}
 
-UP_VECTOR = (0.0, 0.0, 1.0)  # placeholder, calibrated on device
+UP_VECTOR = (0.016, -0.999, 0.038)  # "LEDs up" = QMI8658A -Y, measured on Board 2 (14.12.2026)
 STATUS_PATH = "/dev/shm/mp3player_leds.json"
-DEFAULT_STATUS = {"wifi": "off", "bt": "off", "mode_cue": None}
+DEFAULT_STATUS = {"wifi": "off", "bt": "off", "mode_cue": None, "screen_on": True}
 
 _BLACK = (0, 0, 0)
 

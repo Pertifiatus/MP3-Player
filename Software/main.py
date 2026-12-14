@@ -626,8 +626,8 @@ def main():
     led_enabled_before_off = None
 
     def sleep_screen(disable_leds=False):
-        # auto-sleep only darkens the backlight (status LEDs/tilt gesture stay
-        # active); only the power-button short press ("LED aus") disables LEDs
+        # auto-sleep darkens the backlight; status LEDs follow via "screen_on".
+        # only the power-button short press ("LED aus") also disables button LEDs
         nonlocal screen_off, led_enabled_before_off
         if screen_off:
             return
@@ -700,6 +700,7 @@ def main():
                 state.qc_phase == "connecting" or state.bt_pair_status == "pairing"
                 or state.bt_action_status == "working"),
             "mode_cue": state.led_mode_cue,
+            "screen_on": not screen_off,  # status LEDs stay dark while the display sleeps
         }
         if state.status_polled and led_status_now != last_led_status:
             try:

@@ -21,6 +21,12 @@ class PowerButton:
         self._pin.pull = digitalio.Pull.UP
         self._pressed_since = None
         self._shutdown_fired = False
+        # Still held from the power-on press (it has to be held through boot until
+        # gpio16-hold takes over)? Treat it as already "spent", so it neither shuts
+        # down nor counts as a short press - only a fresh press after release does.
+        if not self._pin.value:
+            self._pressed_since = time.monotonic()
+            self._shutdown_fired = True
 
     def poll(self):
         """Call regularly (e.g. every main-loop iteration). Returns "short_press"

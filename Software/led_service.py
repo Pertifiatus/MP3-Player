@@ -106,7 +106,7 @@ def main():
             leds.mode = MODE_STATIC
             leds.color = (40, 40, 40)  # dim grey: "on but no battery data yet"
 
-        if not led["enabled"]:
+        if not led["enabled"] or not status["screen_on"]:  # display asleep -> status LEDs dark
             frame = [_BLACK] * 6
         else:
             mode_cue = None
