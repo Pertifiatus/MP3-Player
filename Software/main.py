@@ -570,8 +570,8 @@ def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, kno
     return False
 
 
-# orientation() of the IMU when the front display faces the table. "z-" = opposite
-# of lying flat on the back (measured flat: z+ ~ +1 g) - verify live, see CLAUDE.md.
+# orientation() of the IMU when the front display faces the table - measured on
+# Board 2 (14.12.2026): face-down reads (0.05, 0.07, -0.97) g.
 FACE_DOWN_ORIENTATION = "z-"
 
 
