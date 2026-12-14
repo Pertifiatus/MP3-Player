@@ -51,6 +51,11 @@ echo "options spidev bufsiz=131072" | sudo tee /etc/modprobe.d/spidev.conf
 # of modprobe.d - without a rebuild the option is ignored and main.py crashes
 # with "Message too long" (14.12.2026)
 sudo update-initramfs -u
+# SPI clock follows the core clock; keep it at 500 MHz so display frames don't
+# slow from ~46 to ~85 ms when ondemand idles the core (see sdcard-boot-config.txt).
+# Takes effect after the next reboot.
+grep -q '^core_freq_min=' /boot/firmware/config.txt \
+  || echo "core_freq_min=500" | sudo tee -a /boot/firmware/config.txt
 
 # --- python packages ---
 pip3 install --break-system-packages \
