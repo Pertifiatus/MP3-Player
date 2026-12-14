@@ -176,6 +176,17 @@ def test_low_battery_i2c_hiccup_keeps_timer():
     assert m.update(3.2, False, LOW_BATTERY_DEBOUNCE_S) is True
 
 
+def test_idle_shutdown():
+    t = power_button.IdleShutdownTimer(0.0)
+    assert t.update(899.0, 0.0, False, 900) is False
+    assert t.update(900.0, 0.0, False, 900) is True
+    assert t.update(900.0, 500.0, False, 900) is False  # button press resets
+    assert t.update(9999.0, 0.0, False, 0) is False  # 0 = never
+    assert t.update(5000.0, 0.0, True, 900) is False  # playing: never, and resets
+    assert t.update(5899.0, 0.0, False, 900) is False  # album just ended - full timeout again
+    assert t.update(5900.0, 0.0, False, 900) is True
+
+
 if __name__ == "__main__":
     tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
     for t in tests:

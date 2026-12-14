@@ -16,7 +16,7 @@ import ui_render
 import connectivity
 import sync_youtube
 from buttonbox import ButtonBox, ThreadedPoller
-from power_button import PowerButton, LowBatteryMonitor, trigger_shutdown
+from power_button import PowerButton, LowBatteryMonitor, IdleShutdownTimer, trigger_shutdown
 from settings import Settings
 from qmi8658 import QMI8658, orientation, magnitude, SHAKE_THRESHOLD_G
 from max17048 import MAX17048
@@ -682,6 +682,7 @@ def main():
     last_anim_redraw = time.monotonic()
     last_rendered_screen = state.screen
     last_activity = time.monotonic()
+    idle_shutdown = IdleShutdownTimer(last_activity)
     last_seen_wifi_connected = state.wifi_connected
     last_seen_bt_connected = state.bt_connected
     knob_held = False
@@ -767,6 +768,18 @@ def main():
         auto_sleep_s = settings.get("display", "auto_sleep_s")
         if not screen_off and auto_sleep_s and now - last_activity >= auto_sleep_s:
             sleep_screen()
+
+        if idle_shutdown.update(
+                now, last_activity,
+                busy=bool(state.now_playing and state.now_playing.playing)
+                     or bool(worker._thread and worker._thread.is_alive())
+                     or bool(state.charging)  # stay on while charging (80%-limit logic needs the Pi)
+                     or connectivity.ssh_session_active(),  # don't power off mid-SSH (dev work)
+                timeout_s=settings.get("display", "auto_shutdown_s")):
+            print("Auto-Abschaltung: zu lange inaktiv", flush=True)
+            sink.push(ui_render.render_shutdown(state))
+            trigger_shutdown()
+            return
 
         # settings.get(...) itself gates re-firing: once wifi_set_enabled(False)
         # lands, connectivity.wifi = False, so this stops matching on the next

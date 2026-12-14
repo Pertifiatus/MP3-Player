@@ -80,6 +80,21 @@ class LowBatteryMonitor:
         return now - self._below_since >= LOW_BATTERY_DEBOUNCE_S
 
 
+class IdleShutdownTimer:
+    """Auto power-off for a forgotten device. update() returns True once there
+    has been neither user input nor busy time (music playing, sync running, charging)
+    for timeout_s. Busy time counts as activity so the device doesn't switch
+    off the instant a long album ends."""
+    def __init__(self, now):
+        self._last_busy = now
+
+    def update(self, now, last_input, busy, timeout_s):
+        if busy:
+            self._last_busy = now
+            return False
+        return bool(timeout_s) and now - max(last_input, self._last_busy) >= timeout_s
+
+
 def trigger_shutdown():
     """Needs a scoped NOPASSWD sudoers rule - plain `sudo systemctl poweroff`
     run from a script has no TTY to answer a password prompt on and would

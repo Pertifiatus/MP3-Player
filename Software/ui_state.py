@@ -119,6 +119,8 @@ SETTINGS_ITEMS = {
         {"key": "ui_scale", "label": "UI-Groesse", "type": "stepper", "min": 1, "max": 5},
         {"key": "auto_sleep_s", "label": "Auto-Aus", "type": "choice",
          "choices": [(0, "Nie"), (15, "15s"), (30, "30s"), (60, "60s"), (120, "2min")]},
+        {"key": "auto_shutdown_s", "label": "Abschalten nach", "type": "choice",
+         "choices": [(0, "Nie"), (300, "5min"), (900, "15min"), (1800, "30min"), (3600, "60min")]},
         {"key": "status_ring", "label": "Statusanzeige", "type": "choice",
          "choices": [("home", "Nur Home"), ("home_playing", "Home + Player"), ("always", "Ueberall")]},
     ],
