@@ -15,6 +15,9 @@ import neopixel
 
 NUM_LEDS = 9
 BUTTON_LEDS = range(6, 9)
+# Brightness steps 1-5 -> PWM scale. Exponential, since the eye is log-ish: the old
+# linear step/5 made level 1 (20 %) far too bright. Max capped at 45 %. Tune on device.
+BRIGHTNESS_SCALE = (0.02, 0.05, 0.10, 0.22, 0.45)
 PIN = board.D12
 
 MODE_OFF = "off"
@@ -42,7 +45,7 @@ class LEDController:
         self.brightness = 3  # 1-5 stepper, matches display brightness UX
 
     def _apply_brightness(self, rgb):
-        scale = self.brightness / 5.0
+        scale = BRIGHTNESS_SCALE[max(1, min(5, self.brightness)) - 1]
         return tuple(int(c * scale) for c in rgb)
 
     def refresh(self, battery_pct=None):

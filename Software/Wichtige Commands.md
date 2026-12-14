@@ -22,11 +22,19 @@ i2cset -y 1 0x36 0x06 0x40 0x00 i
 
 
 
-**Copy Files**
+**--Setup--**
 
 
+
+Copy Files
 
 scp -i "C:\\Users\\Per Kenner\\.ssh\\id\_ed25519\_mp3player" -r "C:\\Users\\Per Kenner\\Documents\\GitHub\\MP3-Player\\Software" pkenner@192.168.188.108:mp3player
+
+
+
+Setup ausführen
+
+cd \~/mp3player \&\& bash setup\_pi.sh
 
 
 

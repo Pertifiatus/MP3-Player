@@ -52,6 +52,7 @@ def main():
     battery_pct = None
     last_soc = last_cfg = -1e9
     led = {"enabled": True, "mode": "static", "color_index": 0, "brightness": 3}
+    tilt_enabled = True
     status = read_status()
     prev = {"wifi": status["wifi"], "bt": status["bt"]}   # first read is a baseline, not a change
     cue_start = {"wifi": None, "bt": None}
@@ -65,7 +66,9 @@ def main():
 
         if now - last_cfg >= SETTINGS_INTERVAL_S:
             last_cfg = now
-            led = Settings().data["led"]
+            cfg = Settings().data
+            led = cfg["led"]
+            tilt_enabled = cfg["motion"]["tilt_leds"]
             status = read_status()
             leds.brightness = led["brightness"]
             if not led["enabled"]:
@@ -93,7 +96,7 @@ def main():
                 battery_pct = pct
 
         tilt = 0.0
-        if imu is not None:
+        if imu is not None and tilt_enabled:
             try:
                 a = imu.read_accel_g()
                 ema = tuple(a) if ema is None else tuple(e + EMA_ALPHA * (v - e) for e, v in zip(ema, a))

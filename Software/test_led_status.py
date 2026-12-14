@@ -1,10 +1,15 @@
 """Pure-logic tests for led_status - no hardware needed. Run: python test_led_status.py"""
-from led_status import (battery_leds, tilt_deg, tilt_level, cue_level, wireless_status, TiltGate,
+from led_status import (battery_levels, tilt_deg, tilt_level, cue_level, wireless_status, TiltGate,
                         status_frame, read_status, write_status, DEFAULT_STATUS)
 
 
-def test_battery_leds():
-    assert [battery_leds(p) for p in (None, 0, 1, 25, 26, 50, 51, 76, 100)] == [0, 0, 1, 1, 2, 2, 3, 4, 4]
+def test_battery_levels():
+    assert battery_levels(None) == [0.0] * 4
+    assert battery_levels(0) == [0.0] * 4
+    assert battery_levels(12.5) == [0.5, 0.0, 0.0, 0.0]   # each LED dims with its own 25 % share
+    assert battery_levels(60) == [1.0, 1.0, 0.4, 0.0]
+    assert battery_levels(100) == [1.0] * 4
+    assert battery_levels(120) == [1.0] * 4
 
 
 def test_tilt_deg_and_level():
@@ -46,8 +51,8 @@ def test_tilt_gate_needs_1s_hold_then_follows_level_until_zero():
 def test_status_frame_tilt_shows_battery_and_wireless():
     f = status_frame(battery_pct=60, wifi="connected", bt="off", wifi_cue=0.0, bt_cue=0.0,
                      tilt=1.0, mode_cue=None, now=0.0)
-    assert f[:4] == [(0, 200, 90)] * 3 + [(0, 0, 0)]
-    assert f[4] == (51, 225, 176) and f[5] == (0, 0, 0)
+    assert f[:4] == [(255, 255, 255)] * 2 + [(102, 102, 102), (0, 0, 0)]  # white, 3rd LED 40 % full
+    assert f[4] == (255, 255, 255) and f[5] == (0, 0, 0)
 
 
 def test_status_frame_battery_hidden_without_tilt_but_wireless_cue_shows():
@@ -65,13 +70,7 @@ def test_status_frame_mode_cue_overrides_battery_leds():
 def test_status_frame_unknown_mode_cue_ignored():
     f = status_frame(battery_pct=100, wifi="off", bt="off", wifi_cue=0.0, bt_cue=0.0,
                      tilt=1.0, mode_cue=("bogus", 1.0), now=0.0)
-    assert f[:4] == [(0, 200, 90)] * 4
-
-
-def test_status_frame_low_battery_red():
-    f = status_frame(battery_pct=20, wifi="off", bt="off", wifi_cue=0.0, bt_cue=0.0,
-                     tilt=1.0, mode_cue=None, now=0.0)
-    assert f[0] == (220, 60, 40)
+    assert f[:4] == [(255, 255, 255)] * 4
 
 
 def test_read_status_survives_missing_and_garbage():

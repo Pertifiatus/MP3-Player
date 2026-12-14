@@ -438,6 +438,52 @@ def test_design_choice_cycles_through_all_designs():
     assert seen == values[1:] + values[:1]  # every design once, then back to Klassik
 
 
+def _playing_state():
+    s = make_state()
+    s.current_playlist_idx = 0
+    s.playlist_sel = 0
+    s.playlist_open()
+    s.now_playing.tracks = s.now_playing.tracks * 3  # shuffle needs > 1 track
+    return s
+
+
+def test_shake_shuffles_once_per_cooldown():
+    s = _playing_state()
+    skips = []
+    s.now_playing.skip = lambda d, shuffle=False: skips.append(shuffle)
+    for t in (10.0, 10.1, 10.2, 11.0):  # one shake spans several 0.1 s polls
+        s.apply_motion(face_down=False, shake=True, now=t)
+    assert skips == [True]
+    s.apply_motion(face_down=False, shake=True, now=10.0 + ui_state.SHAKE_COOLDOWN_S)
+    assert skips == [True, True]
+
+
+def test_face_down_pauses_and_turning_back_resumes():
+    s = _playing_state()
+    assert s.apply_motion(face_down=True, shake=False, now=0.0)
+    assert not s.now_playing.playing
+    s.apply_motion(face_down=True, shake=False, now=0.1)  # still down: stays paused
+    assert not s.now_playing.playing
+    assert s.apply_motion(face_down=False, shake=False, now=0.2)
+    assert s.now_playing.playing
+
+
+def test_turning_back_does_not_resume_a_manual_pause():
+    s = _playing_state()
+    s.now_playing.toggle()  # user paused by button
+    s.apply_motion(face_down=True, shake=False, now=0.0)
+    s.apply_motion(face_down=False, shake=False, now=0.1)
+    assert not s.now_playing.playing
+
+
+def test_motion_features_respect_settings():
+    s = _playing_state()
+    s.settings.set("motion", "flip_to_pause", False)
+    s.settings.set("motion", "shake_to_shuffle", False)
+    assert not s.apply_motion(face_down=True, shake=True, now=0.0)
+    assert s.now_playing.playing
+
+
 if __name__ == "__main__":
     tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
     for t in tests:

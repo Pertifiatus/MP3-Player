@@ -570,44 +570,23 @@ def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, kno
     return False
 
 
+# orientation() of the IMU when the front display faces the table. "z-" = opposite
+# of lying flat on the back (measured flat: z+ ~ +1 g) - verify live, see CLAUDE.md.
+FACE_DOWN_ORIENTATION = "z-"
+
+
 def apply_motion_features(state):
-    """Poll the IMU and apply shake-to-shuffle / flip-to-pause. Returns True if
-    something changed that needs a redraw.
-
-    ponytail: simple threshold logic, no cooldown beyond the fixed poll interval -
-    a real shake gesture will likely fire this multiple times in a row. Add a
-    cooldown/debounce once this is tested on real hardware.
-
-    NOT implemented here: "Auto-Display-Wechsel" (auto_display_switch setting).
-    That needs the back display driven from this same loop too (today it's a
-    separate script) - the setting exists in Settings/UI already, but doesn't
-    do anything yet. See NOTES_FOR_PER.md.
-    """
+    """Poll the IMU and feed shake/face-down into UIState.apply_motion (shuffle with
+    cooldown, flip-to-pause with resume). Returns True if a redraw is due."""
     try:
         accel = state.imu.read_accel_g()
     except OSError as e:
         # transient I2C glitch - used to crash the whole app (and any running sync)
         print(f"imu: I2C-Lesefehler, ignoriert: {e}", flush=True)
         return False
-    mag = magnitude(accel)
-    dirty = False
-
-    if (state.settings.get("motion", "shake_to_shuffle") and mag > SHAKE_THRESHOLD_G
-            and state.screen == ui_state.SCREEN_PLAYING and state.now_playing):
-        state.now_playing.skip(1, shuffle=True)
-        state.shuffle = True
-        dirty = True
-
-    if state.settings.get("motion", "flip_to_pause"):
-        # ponytail: "z-" assumed to mean "face down" - NOT verified against real
-        # hardware (depends on how the QMI8658A sits relative to the two screens).
-        # Hold the board face-down/face-up and check orientation() output first.
-        if (orientation(accel) == "z-" and state.screen == ui_state.SCREEN_PLAYING
-                and state.now_playing and state.now_playing.playing):
-            state.now_playing.toggle()
-            dirty = True
-
-    return dirty
+    return state.apply_motion(face_down=orientation(accel) == FACE_DOWN_ORIENTATION,
+                              shake=magnitude(accel) > SHAKE_THRESHOLD_G,
+                              now=time.monotonic())
 
 
 def main():

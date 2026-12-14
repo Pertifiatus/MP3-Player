@@ -13,11 +13,9 @@ HOLD_S = 2.0
 FADE_OUT_S = 1.0
 PULSE_PERIOD_S = 1.5
 
-WIFI_COLOR = (51, 225, 176)
+WIFI_COLOR = (255, 255, 255)
 BT_COLOR = (47, 140, 255)
-BATTERY_COLOR = (0, 200, 90)
-BATTERY_LOW_COLOR = (220, 60, 40)
-BATTERY_LOW_PCT = 25
+BATTERY_COLOR = (255, 255, 255)
 MODE_COLORS = {"volume": (255, 204, 0), "skip": (10, 132, 255)}
 
 UP_VECTOR = (0.016, -0.999, 0.038)  # "LEDs up" = QMI8658A -Y, measured on Board 2 (14.12.2026)
@@ -27,10 +25,12 @@ DEFAULT_STATUS = {"wifi": "off", "bt": "off", "mode_cue": None, "screen_on": Tru
 _BLACK = (0, 0, 0)
 
 
-def battery_leds(pct):
-    if pct is None or pct <= 0:
-        return 0
-    return min(4, math.ceil(pct / 25))
+def battery_levels(pct):
+    """Brightness 0..1 per battery LED: each LED stands for 25 % and dims with how
+    much of its own 25 % share is filled (60 % -> full, full, 0.4, off)."""
+    if pct is None:
+        return [0.0] * 4
+    return [max(0.0, min(1.0, (pct - 25 * i) / 25)) for i in range(4)]
 
 
 def tilt_deg(accel, up=UP_VECTOR):
@@ -98,9 +98,8 @@ def _scale(color, level):
 
 def status_frame(*, battery_pct, wifi, bt, wifi_cue, bt_cue, tilt, mode_cue, now):
     frame = [_BLACK] * 6
-    bcolor = BATTERY_LOW_COLOR if battery_pct is not None and battery_pct <= BATTERY_LOW_PCT else BATTERY_COLOR
-    for i in range(battery_leds(battery_pct)):
-        frame[i] = _scale(bcolor, tilt)
+    for i, fill in enumerate(battery_levels(battery_pct)):
+        frame[i] = _scale(BATTERY_COLOR, fill * tilt)
     mode_color = MODE_COLORS.get(mode_cue[0]) if mode_cue else None
     if mode_color and mode_cue[1] > 0:
         frame[:4] = [_scale(mode_color, mode_cue[1])] * 4

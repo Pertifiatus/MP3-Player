@@ -199,9 +199,9 @@ def bluetooth_known_devices():
     right now - used for the "known devices" list in the Bluetooth menu.
 
     Filtered by "Trusted" rather than "Paired": confirmed live that AirPods had
-    BlueZ flip "Paired" back to false on disconnect. That was most likely an
-    LE-only bond (no classic link key stored), which setup_pi.sh now prevents
-    via ControllerMode=bredr - "Trusted" stays the safer filter regardless."""
+    BlueZ show "Paired: no" for them. Root cause (14.12.2026): the adapter
+    wasn't bondable when pairing, so no link key was stored - setup_pi.sh now
+    sets AlwaysPairable=true. "Trusted" stays the safer filter regardless."""
     r = _run(["bluetoothctl", "devices", "Trusted"])
     devices = _parse_devices(r.stdout) if r.returncode == 0 else []
     rc = _run(["bluetoothctl", "devices", "Connected"])
@@ -258,9 +258,15 @@ def bluetooth_pair(mac, timeout=20):
     """Pair (if not already known), trust, and connect. Returns (success, error).
     Devices needing a passkey confirmation (rare for headphones - most use
     "Just Works" SSP) can't be answered non-interactively; `timeout` bounds
-    that instead of hanging the calling thread forever."""
-    known_macs = {d["mac"] for d in bluetooth_known_devices()}
-    if mac not in known_macs:
+    that instead of hanging the calling thread forever.
+
+    Skips `pair` only if BlueZ actually holds a bond ("Paired"), not merely
+    "Trusted": a trusted device without a stored link key (left over from a
+    pairing done while the adapter wasn't bondable) needs a real re-pair -
+    a plain `connect` can't fix that."""
+    rp = _run(["bluetoothctl", "devices", "Paired"])
+    paired_macs = {m for m, _ in _DEVICE_LINE.findall(rp.stdout)} if rp.returncode == 0 else set()
+    if mac not in paired_macs:
         r = _run(["bluetoothctl", "pair", mac], timeout=timeout)
         if r.returncode != 0:
             return False, _short_error(r, "Pairing fehlgeschlagen")

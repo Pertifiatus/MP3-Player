@@ -32,7 +32,7 @@ DEFAULTS = {
         "excluded_playlists": [],  # playlist names sync_library() skips entirely
     },
     "motion": {
-        "auto_display_switch": True,
+        "tilt_leds": True,  # led_service: hold "LEDs up" 1 s -> status LEDs fade in
         "shake_to_shuffle": True,
         "flip_to_pause": True,
     },

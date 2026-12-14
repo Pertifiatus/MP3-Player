@@ -149,7 +149,7 @@ SETTINGS_ITEMS = {
         {"key": "storage", "label": "Speicher", "type": "info", "detail": ""},
     ],
     "motion": [
-        {"key": "auto_display_switch", "label": "Auto-Display-Wechsel", "type": "toggle"},
+        {"key": "tilt_leds", "label": "Kippen = Status-LEDs", "type": "toggle"},
         {"key": "shake_to_shuffle", "label": "Schuetteln = Shuffle", "type": "toggle"},
         {"key": "flip_to_pause", "label": "Umdrehen = Pause", "type": "toggle"},
     ],
@@ -167,6 +167,7 @@ ENCODER_MODE_SKIP = "skip"
 ENCODER_MODE_VOLUME = "volume"
 
 SCRUB_STEP_S = 5.0
+SHAKE_COOLDOWN_S = 1.5  # one shake spans several IMU polls - shuffle only once
 
 # Home screen's "hold Play/Pause" gesture - see UIState.quick_connect_*() below.
 QUICK_CONNECT_HOLD_S = 2.0
@@ -245,6 +246,8 @@ class UIState:
         self.charging = False  # set by main.py from RT9466.read_status() == "charging"
         self.battery_watts = None  # approx. charge power (VCELL * commanded ICHG), only while charging
         self.battery_eta_min = None  # smoothed estimated minutes remaining, only while NOT charging
+        self.flip_paused = False  # paused by turning the device face-down -> resume when turned back
+        self.last_shake = -1e9  # monotonic time of the last shake-shuffle (cooldown)
         self.led_mode_cue = None  # {"mode", "ts"}, published to the LED service by main.py
         self.wifi_connected = False  # set by main.py from connectivity.wifi_known_connections()
         self.bt_connected = False  # set by main.py from connectivity.bluetooth_known_devices()
@@ -486,6 +489,31 @@ class UIState:
         self.now_playing = NowPlaying(tracks, self.playlist_sel, self.current_playlist_idx)
         self._set_last_played((self.current_playlist_idx, self.playlist_sel))
         self.screen = SCREEN_PLAYING
+
+    def apply_motion(self, face_down, shake, now):
+        """Shake = shuffle (once per SHAKE_COOLDOWN_S), face-down = pause; turning
+        it back resumes only a pause the flip caused. Returns True if a redraw is due."""
+        np = self.now_playing
+        if np is None or self.screen != SCREEN_PLAYING:
+            self.flip_paused = False
+            return False
+        dirty = False
+        if (shake and self.settings.get("motion", "shake_to_shuffle")
+                and now - self.last_shake >= SHAKE_COOLDOWN_S):
+            self.last_shake = now
+            np.skip(1, shuffle=True)
+            self.shuffle = True
+            dirty = True
+        if self.settings.get("motion", "flip_to_pause"):
+            if face_down and np.playing:
+                np.toggle()
+                self.flip_paused = dirty = True
+            elif not face_down and self.flip_paused:
+                self.flip_paused = False
+                if not np.playing:
+                    np.toggle()
+                    dirty = True
+        return dirty
 
     def note_now_playing(self):
         """Keeps last_played (Home's "Fortsetzen" tile, Quick Connect, and

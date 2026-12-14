@@ -92,6 +92,23 @@ def test_bluetooth_pair_skips_pair_step_if_already_known():
     assert any("connect" in c for c in calls)
 
 
+def test_bluetooth_pair_repairs_trusted_but_unbonded_device():
+    # Live bug: AirPods stayed "Trusted" without a link key, so re-pairing
+    # from the UI only ran `connect` and never stored a bond.
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if "Trusted" in cmd:
+            return _FakeResult(stdout="Device 18:3F:70:5C:C6:3F AirPods Pro\n")
+        return _FakeResult(stdout="")  # Paired list empty, pair/trust/connect ok
+
+    subprocess.run = fake_run
+    success, _ = connectivity.bluetooth_pair("18:3F:70:5C:C6:3F")
+    assert success
+    assert ["bluetoothctl", "pair", "18:3F:70:5C:C6:3F"] in calls
+
+
 def test_bluetooth_known_devices_marks_connected():
     trusted_stdout = (
         "Device AA:BB:CC:DD:EE:FF Sony WH-1000XM4\n"

@@ -155,7 +155,11 @@ EOF
 # JustWorksRepairing=always: accept a re-pair silently if the headset ever
 # drops its own key. Takes effect on bluetooth.service restart; devices
 # paired before this change must be removed + paired once more.
-for kv in "ControllerMode = bredr" "JustWorksRepairing = always"; do
+# AlwaysPairable=true: bluetoothd otherwise starts with Pairable/bondable OFF,
+# and a pair done then stores no link key at all ("Paired: no" right after
+# pairing, confirmed live 14.12.2026) - the actual cause of AirPods needing a
+# fresh pair every time. With it on, the bond persists across reboots.
+for kv in "ControllerMode = bredr" "JustWorksRepairing = always" "AlwaysPairable = true"; do
     key="${kv%% *}"
     if grep -qE "^#?\s*$key\s*=" /etc/bluetooth/main.conf; then
         sudo sed -i -E "s|^#?\s*$key\s*=.*|$kv|" /etc/bluetooth/main.conf
