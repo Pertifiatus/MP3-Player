@@ -122,6 +122,29 @@ def test_next_press_after_release_works_normally():
         power_button.time.monotonic = original
 
 
+def test_press_held_from_power_on_never_shuts_down():
+    held = _FakePin()
+    held.value = False  # still pressed from the power-on press when main.py starts
+    dio = sys.modules["digitalio"]
+    orig_dio, dio.DigitalInOut = dio.DigitalInOut, lambda pin: held
+    clock = _FakeClock()
+    orig_clock, power_button.time.monotonic = power_button.time.monotonic, clock
+    try:
+        pb = PowerButton()
+        clock.advance(SHUTDOWN_HOLD_S * 3)
+        assert pb.poll() is None
+        held.value = True
+        assert pb.poll() is None  # releasing the boot press is not a short press either
+        held.value = False
+        clock.advance(SHUTDOWN_HOLD_S + 0.1)
+        pb.poll()
+        clock.advance(SHUTDOWN_HOLD_S + 0.1)
+        assert pb.poll() == "shutdown"  # a fresh hold after release still works
+    finally:
+        dio.DigitalInOut = orig_dio
+        power_button.time.monotonic = orig_clock
+
+
 def test_low_battery_fires_only_after_debounce():
     m = LowBatteryMonitor()
     assert m.update(LOW_BATTERY_SHUTDOWN_V, False, 100.0) is False  # at the threshold counts, timer starts
@@ -151,6 +174,17 @@ def test_low_battery_i2c_hiccup_keeps_timer():
     assert m.update(3.2, False, 0.0) is False
     assert m.update(None, False, 5.0) is False  # no information
     assert m.update(3.2, False, LOW_BATTERY_DEBOUNCE_S) is True
+
+
+def test_idle_shutdown():
+    t = power_button.IdleShutdownTimer(0.0)
+    assert t.update(899.0, 0.0, False, 900) is False
+    assert t.update(900.0, 0.0, False, 900) is True
+    assert t.update(900.0, 500.0, False, 900) is False  # button press resets
+    assert t.update(9999.0, 0.0, False, 0) is False  # 0 = never
+    assert t.update(5000.0, 0.0, True, 900) is False  # playing: never, and resets
+    assert t.update(5899.0, 0.0, False, 900) is False  # album just ended - full timeout again
+    assert t.update(5900.0, 0.0, False, 900) is True
 
 
 if __name__ == "__main__":

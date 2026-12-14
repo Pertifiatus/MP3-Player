@@ -21,6 +21,12 @@ class PowerButton:
         self._pin.pull = digitalio.Pull.UP
         self._pressed_since = None
         self._shutdown_fired = False
+        # Still held from the power-on press (it has to be held through boot until
+        # gpio16-hold takes over)? Treat it as already "spent", so it neither shuts
+        # down nor counts as a short press - only a fresh press after release does.
+        if not self._pin.value:
+            self._pressed_since = time.monotonic()
+            self._shutdown_fired = True
 
     def poll(self):
         """Call regularly (e.g. every main-loop iteration). Returns "short_press"
@@ -72,6 +78,21 @@ class LowBatteryMonitor:
         if self._below_since is None:
             self._below_since = now
         return now - self._below_since >= LOW_BATTERY_DEBOUNCE_S
+
+
+class IdleShutdownTimer:
+    """Auto power-off for a forgotten device. update() returns True once there
+    has been neither user input nor busy time (music playing, sync running, charging)
+    for timeout_s. Busy time counts as activity so the device doesn't switch
+    off the instant a long album ends."""
+    def __init__(self, now):
+        self._last_busy = now
+
+    def update(self, now, last_input, busy, timeout_s):
+        if busy:
+            self._last_busy = now
+            return False
+        return bool(timeout_s) and now - max(last_input, self._last_busy) >= timeout_s
 
 
 def trigger_shutdown():

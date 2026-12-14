@@ -16,12 +16,13 @@ import ui_render
 import connectivity
 import sync_youtube
 from buttonbox import ButtonBox, ThreadedPoller
-from power_button import PowerButton, LowBatteryMonitor, trigger_shutdown
+from power_button import PowerButton, LowBatteryMonitor, IdleShutdownTimer, trigger_shutdown
 from settings import Settings
 from qmi8658 import QMI8658, orientation, magnitude, SHAKE_THRESHOLD_G
 from max17048 import MAX17048
 from rt9466 import RT9466
 import charge_control
+import led_status
 
 # Real per-frame cost measured on-device: ~83ms (37ms render + 46ms SPI push,
 # see journalctl -u mp3player.service). The previous 250ms value was an
@@ -56,7 +57,10 @@ def init_display():
     backlight.value = True
     spi = board.SPI()
     display_bus = fourwire.FourWire(
-        spi, command=board.D24, chip_select=board.CE0, reset=board.D25, baudrate=24000000
+        # chip_select=None: the spi0 kernel driver already owns GPIO8 as its CS
+        # ("spi0 CS0" in gpioinfo) and toggles it per transfer - claiming it
+        # again here fails with EBUSY on current kernels.
+        spi, command=board.D24, chip_select=None, reset=board.D25, baudrate=24000000
     )
     # adafruit_gc9a01a.GC9A01A(...) runs the chip's power-on/gamma/sleep-out/
     # COLMOD/MADCTL init sequence over display_bus - that's the only thing it's
@@ -248,6 +252,7 @@ class StatusWorker:
         while True:
             self.state.wifi_connected = any(n["connected"] for n in connectivity.wifi_known_connections())
             self.state.bt_connected = any(d["connected"] for d in connectivity.bluetooth_known_devices())
+            self.state.status_polled = True
             time.sleep(STATUS_POLL_INTERVAL)
 
 
@@ -399,14 +404,6 @@ class PlaybackSync:
             np.position = pos
 
 
-# Colors for the knob's skip<->volume mode-change LED cue (main board LED index
-# 4, see led_service.py) - yellow/2s entering volume mode, a quick blue blip
-# back to skip. Matches ui_state.ENCODER_MODE_* semantics, not a UI palette
-# constant, so it lives here next to the code that fires it.
-_MODE_CUE_VOLUME = ([255, 204, 0], 2.0)
-_MODE_CUE_SKIP = ([10, 132, 255], 0.6)
-
-
 def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, knob_held, knob_rotated_while_held):
     screen = state.screen
 
@@ -466,8 +463,7 @@ def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, kno
     if event["type"] == "button_up" and event["name"] == "knob":
         if screen == ui_state.SCREEN_PLAYING and state.now_playing and not knob_rotated_while_held:
             new_mode = state.now_playing.toggle_encoder_mode()
-            color, duration = (_MODE_CUE_VOLUME if new_mode == ui_state.ENCODER_MODE_VOLUME else _MODE_CUE_SKIP)
-            state.settings.set("led", "indicator", {"color": color, "duration": duration, "ts": time.time()})
+            state.led_mode_cue = {"mode": new_mode, "ts": time.time()}
             return True
         return False
 
@@ -629,13 +625,16 @@ def main():
     screen_off = False
     led_enabled_before_off = None
 
-    def sleep_screen():
+    def sleep_screen(disable_leds=False):
+        # auto-sleep darkens the backlight; status LEDs follow via "screen_on".
+        # only the power-button short press ("LED aus") also disables button LEDs
         nonlocal screen_off, led_enabled_before_off
         if screen_off:
             return
         screen_off = True
-        led_enabled_before_off = settings.get("led", "enabled")
-        settings.set("led", "enabled", False)
+        if disable_leds:
+            led_enabled_before_off = settings.get("led", "enabled")
+            settings.set("led", "enabled", False)
         backlight.value = False
 
     def wake_screen():
@@ -643,7 +642,9 @@ def main():
         if not screen_off:
             return
         screen_off = False
-        settings.set("led", "enabled", True if led_enabled_before_off is None else led_enabled_before_off)
+        if led_enabled_before_off is not None:
+            settings.set("led", "enabled", led_enabled_before_off)
+            led_enabled_before_off = None
         backlight.value = True
 
     try:
@@ -681,13 +682,35 @@ def main():
     last_anim_redraw = time.monotonic()
     last_rendered_screen = state.screen
     last_activity = time.monotonic()
+    idle_shutdown = IdleShutdownTimer(last_activity)
     last_seen_wifi_connected = state.wifi_connected
     last_seen_bt_connected = state.bt_connected
     knob_held = False
     knob_rotated_while_held = False
+    last_led_status = None
+    led_write_failed = False
 
     while True:
         loop_start = time.monotonic()
+        led_status_now = {
+            "wifi": led_status.wireless_status(
+                settings.get("connectivity", "wifi"), state.wifi_connected,
+                state.wifi_connect_status == "connecting"),
+            "bt": led_status.wireless_status(
+                settings.get("connectivity", "bluetooth"), state.bt_connected,
+                state.qc_phase == "connecting" or state.bt_pair_status == "pairing"
+                or state.bt_action_status == "working"),
+            "mode_cue": state.led_mode_cue,
+            "screen_on": not screen_off,  # status LEDs stay dark while the display sleeps
+        }
+        if state.status_polled and led_status_now != last_led_status:
+            try:
+                led_status.write_status(led_status_now)
+                last_led_status = led_status_now
+            except OSError as e:
+                if not led_write_failed:  # log once, not every loop
+                    print(f"LED-Status nicht schreibbar: {e}", flush=True)
+                    led_write_failed = True
         dirty = False
         poll_start = loop_start
         for event in buttons.poll():
@@ -736,7 +759,7 @@ def main():
             if screen_off:
                 wake_screen()
             else:
-                sleep_screen()
+                sleep_screen(disable_leds=True)
             dirty = True
         poll_ms = (time.monotonic() - poll_start) * 1000
 
@@ -745,6 +768,18 @@ def main():
         auto_sleep_s = settings.get("display", "auto_sleep_s")
         if not screen_off and auto_sleep_s and now - last_activity >= auto_sleep_s:
             sleep_screen()
+
+        if idle_shutdown.update(
+                now, last_activity,
+                busy=bool(state.now_playing and state.now_playing.playing)
+                     or bool(worker._thread and worker._thread.is_alive())
+                     or bool(state.charging)  # stay on while charging (80%-limit logic needs the Pi)
+                     or connectivity.ssh_session_active(),  # don't power off mid-SSH (dev work)
+                timeout_s=settings.get("display", "auto_shutdown_s")):
+            print("Auto-Abschaltung: zu lange inaktiv", flush=True)
+            sink.push(ui_render.render_shutdown(state))
+            trigger_shutdown()
+            return
 
         # settings.get(...) itself gates re-firing: once wifi_set_enabled(False)
         # lands, connectivity.wifi = False, so this stops matching on the next

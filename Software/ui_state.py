@@ -119,6 +119,8 @@ SETTINGS_ITEMS = {
         {"key": "ui_scale", "label": "UI-Groesse", "type": "stepper", "min": 1, "max": 5},
         {"key": "auto_sleep_s", "label": "Auto-Aus", "type": "choice",
          "choices": [(0, "Nie"), (15, "15s"), (30, "30s"), (60, "60s"), (120, "2min")]},
+        {"key": "auto_shutdown_s", "label": "Abschalten nach", "type": "choice",
+         "choices": [(0, "Nie"), (300, "5min"), (900, "15min"), (1800, "30min"), (3600, "60min")]},
         {"key": "status_ring", "label": "Statusanzeige", "type": "choice",
          "choices": [("home", "Nur Home"), ("home_playing", "Home + Player"), ("always", "Ueberall")]},
     ],
@@ -243,8 +245,10 @@ class UIState:
         self.charging = False  # set by main.py from RT9466.read_status() == "charging"
         self.battery_watts = None  # approx. charge power (VCELL * commanded ICHG), only while charging
         self.battery_eta_min = None  # smoothed estimated minutes remaining, only while NOT charging
+        self.led_mode_cue = None  # {"mode", "ts"}, published to the LED service by main.py
         self.wifi_connected = False  # set by main.py from connectivity.wifi_known_connections()
         self.bt_connected = False  # set by main.py from connectivity.bluetooth_known_devices()
+        self.status_polled = False  # True once StatusWorker finished its first poll (no LED status before that)
 
         # Persisted separately from every other settings.json value (see
         # _load_last_played()/_set_last_played() below) - needed so Home's

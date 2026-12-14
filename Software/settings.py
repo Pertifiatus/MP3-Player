@@ -8,6 +8,7 @@ DEFAULTS = {
     "display": {
         "brightness": 3,     # 1-5, drives GC9A01 backlight PWM (GPIO13)
         "auto_sleep_s": 30,  # 0 = never sleep
+        "auto_shutdown_s": 900,  # power off after this long idle (no input, not playing/syncing), 0 = never
         "ui_scale": 3,       # 1-5, index into ui_render.UI_SCALE_STEPS
         "status_ring": "home",  # "home" / "always" - see ui_state.UIState.status_ring_visible()
         "theme": "klassik",  # see themes/__init__.py - Einstellungen → Anzeige → Design
@@ -57,8 +58,10 @@ class Settings:
         return {k: dict(v) for k, v in DEFAULTS.items()}
 
     def save(self):
-        with open(self._path, "w") as f:
+        tmp = self._path + ".tmp"  # atomic: led_service reads this file 10x/s
+        with open(tmp, "w") as f:
             json.dump(self.data, f, indent=2)
+        os.replace(tmp, self._path)
 
     def get(self, category, key):
         return self.data[category][key]

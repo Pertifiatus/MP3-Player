@@ -20,6 +20,7 @@ sudo apt update
 # (util-linux, always present) instead of a swap-manager package - works
 # the same regardless of whether the OS ships dphys-swapfile or zram-only.
 SETUP_SWAPFILE=/var/tmp/setup-swap
+sudo swapoff "$SETUP_SWAPFILE" 2>/dev/null || true
 sudo fallocate -l 1G "$SETUP_SWAPFILE"
 sudo chmod 600 "$SETUP_SWAPFILE"
 sudo mkswap "$SETUP_SWAPFILE" > /dev/null
@@ -41,20 +42,21 @@ sudo apt install -y ffmpeg mpv
 sudo apt install -y bluez bluez-firmware
 sudo apt install -y pipewire pipewire-audio wireplumber libspa-0.2-bluetooth
 
-# Remove the temporary swapfile again now that the heavy installs are done -
-# leaves the system back on its default (zram-only) setup.
-sudo swapoff "$SETUP_SWAPFILE"
-sudo rm -f "$SETUP_SWAPFILE"
-
 # --- i2c-dev module ---
 sudo modprobe i2c-dev
 echo "i2c-dev" | sudo tee /etc/modules-load.d/i2c-dev.conf
+# whole 240x240 display frame (115200 B) in one SPI transfer, see mp3player.service
+echo "options spidev bufsiz=131072" | sudo tee /etc/modprobe.d/spidev.conf
+# spidev is loaded from the initramfs (auto_initramfs=1), which has its own copy
+# of modprobe.d - without a rebuild the option is ignored and main.py crashes
+# with "Message too long" (14.12.2026)
+sudo update-initramfs -u
 
 # --- python packages ---
 pip3 install --break-system-packages \
   luma.lcd luma.oled \
   adafruit-circuitpython-gc9a01a adafruit-blinka adafruit-blinka-displayio \
-  adafruit-circuitpython-neopixel smbus2
+  adafruit-circuitpython-neopixel rpi_ws281x smbus2
 
 # yt-dlp specifically: --upgrade, and separate from the install above - piwheels
 # (the ARM wheel cache pip resolves against here) lags PyPI's source releases,
@@ -69,6 +71,11 @@ pip3 install --break-system-packages \
 # it as "unsupported" and ~40% of downloads then fail. deno lands in
 # ~/.local/bin, sync_youtube.py's DENO_PATH points there.
 pip3 install --break-system-packages --upgrade "yt-dlp[default]" deno
+
+# Remove the temporary swapfile only now - the pip installs above (deno alone
+# is a 41MB wheel) OOM-froze the Pi mid-install when swap was already gone.
+sudo swapoff "$SETUP_SWAPFILE"
+sudo rm -f "$SETUP_SWAPFILE"
 
 # --- GPIO16 soft-power-hold ---
 sudo tee /etc/systemd/system/gpio16-hold.service > /dev/null <<'EOF'
@@ -135,8 +142,27 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 
+# --- BlueZ: classic-only (BR/EDR) controller mode, for AirPods reconnect ---
+# AirPods are dual-mode; in BlueZ's default "dual" mode they tend to bond over
+# LE only, so no classic link key gets stored ("Paired" flips back to "no" on
+# disconnect) and every reconnect needs a fresh pair - A2DP is BR/EDR-only.
+# bredr forces a classic bond. Costs BLE, which nothing in this project uses.
+# JustWorksRepairing=always: accept a re-pair silently if the headset ever
+# drops its own key. Takes effect on bluetooth.service restart; devices
+# paired before this change must be removed + paired once more.
+for kv in "ControllerMode = bredr" "JustWorksRepairing = always"; do
+    key="${kv%% *}"
+    if grep -qE "^#?\s*$key\s*=" /etc/bluetooth/main.conf; then
+        sudo sed -i -E "s|^#?\s*$key\s*=.*|$kv|" /etc/bluetooth/main.conf
+    else
+        sudo sed -i "/^\[General\]/a $kv" /etc/bluetooth/main.conf
+    fi
+done
+sudo systemctl restart bluetooth
+
 sudo cp "$SCRIPT_DIR/mp3player.service" /etc/systemd/system/
 sudo cp "$SCRIPT_DIR/charge_control.service" /etc/systemd/system/
+sudo cp "$SCRIPT_DIR/led_service.service" /etc/systemd/system/
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now gpio16-hold.service
@@ -145,6 +171,7 @@ sudo systemctl enable --now gpio9-pullup.service
 sudo systemctl enable --now bluetooth-unblock.service
 sudo systemctl enable mp3player.service
 sudo systemctl enable charge_control.service
+sudo systemctl enable led_service.service
 
 # --- PipeWire/WirePlumber Bluetooth audio (user services, see connectivity.py's
 # setup notes and player.py's --ao=pipewire) ---

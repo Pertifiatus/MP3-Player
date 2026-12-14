@@ -17,6 +17,11 @@ dtoverlay=spi4-1cs
 force_eeprom_read=0
 disable_poe_fan=1
 
+# SPI clock is derived from the core clock. With the default core_freq_min=200 the
+# ondemand governor drops it to 200-233 MHz when idle and every display frame then
+# takes ~94 ms instead of ~44 ms (choppy Pixelhaus flights, measured 14.12.2026).
+core_freq_min=500
+
 # Enable audio (loads snd_bcm2835)
 dtparam=audio=on
 

@@ -1,9 +1,8 @@
 """SK6812 addressable LED control (GPIO12 / PWM0_0).
 
-Chain length: only 3 LEDs currently wired up (confirmed 17.09.2026, Board 2) -
-per-button indicators, not the originally planned 9-LED main-board+ButtonBox
-chain (that's still the target once the rest are soldered, see NOTES_FOR_PER.md).
-Physical mapping: index 0 = Play/Pause, 1 = Shuffle, 2 = Stop.
+9-LED chain: index 0-3 battery, 4 WiFi, 5 Bluetooth (status LEDs, driven via
+set_status), 6-8 button LEDs (BUTTON_LEDS: off/static/battery modes + colour
+presets apply only to these). Button mapping: 6 = Play/Pause, 7 = Shuffle, 8 = Stop.
 
 Needs root (sudo) to run - the underlying rpi_ws281x library uses PWM+DMA which
 requires direct hardware access. Run this module (or anything importing it) with
@@ -14,7 +13,8 @@ import time
 import board
 import neopixel
 
-NUM_LEDS = 3
+NUM_LEDS = 9
+BUTTON_LEDS = range(6, 9)
 PIN = board.D12
 
 MODE_OFF = "off"
@@ -49,38 +49,30 @@ class LEDController:
         """Push the current mode/color/brightness to the strip. Call after any change,
         and periodically (e.g. once/sec) while mode == MODE_BATTERY so the indicator
         tracks the live charge level."""
-        if self.mode == MODE_OFF:
-            self._pixels.fill((0, 0, 0))
-        elif self.mode == MODE_STATIC:
-            self._pixels.fill(self._apply_brightness(self.color))
-        elif self.mode == MODE_BATTERY:
+        n = len(BUTTON_LEDS)
+        if self.mode == MODE_BATTERY:
             pct = battery_pct if battery_pct is not None else 0
-            lit = round(NUM_LEDS * pct / 100)
-            color = (0, 200, 90) if pct > 20 else (220, 60, 40)
-            color = self._apply_brightness(color)
-            for i in range(NUM_LEDS):
-                self._pixels[i] = color if i < lit else (0, 0, 0)
+            lit = round(n * pct / 100)
+            on = self._apply_brightness((0, 200, 90) if pct > 20 else (220, 60, 40))
+            colors = [on if k < lit else (0, 0, 0) for k in range(n)]
+        elif self.mode == MODE_STATIC:
+            colors = [self._apply_brightness(self.color)] * n
+        else:
+            colors = [(0, 0, 0)] * n
+        for i, c in zip(BUTTON_LEDS, colors):
+            self._pixels[i] = c
         self._pixels.show()
+
+    def set_status(self, frame):
+        """Set LEDs 0-5 from a list of 6 RGB tuples that are ALREADY brightness-scaled
+        (caller applies _apply_brightness). Takes effect on the next refresh()."""
+        for i, c in enumerate(frame):
+            self._pixels[i] = c
 
     def off(self):
         self.mode = MODE_OFF
-        self.refresh()
-
-    def flash_indicator(self, index, rgb, duration, fps=30):
-        """Fade a single LED in and out (triangle envelope) over `duration`
-        seconds, leaving every other LED untouched - used for the brief
-        skip/volume mode-change cue on the encoder knob (see main.py). Blocks
-        the caller for `duration`; led_service.py's poll loop is fine pausing
-        here since it isn't doing anything else time-critical meanwhile.
-        Restores `index` to whatever the current mode/color/brightness would
-        show there afterward, via the normal refresh() path."""
-        steps = max(6, round(duration * fps))
-        for i in range(steps):
-            t = i / (steps - 1)
-            level = t * 2 if t < 0.5 else (1 - t) * 2  # up then down
-            self._pixels[index] = tuple(round(c * level) for c in self._apply_brightness(rgb))
-            self._pixels.show()
-            time.sleep(duration / steps)
+        for i in range(NUM_LEDS):
+            self._pixels[i] = (0, 0, 0)
         self.refresh()
 
 

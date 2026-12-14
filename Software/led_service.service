@@ -1,5 +1,5 @@
 [Unit]
-Description=Mini-Musikplayer LED service (SK6812 strip, watches settings.json)
+Description=Mini-Musikplayer LED service (SK6812 status LEDs + tilt gesture)
 After=multi-user.target
 
 [Service]
