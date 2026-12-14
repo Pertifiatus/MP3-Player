@@ -198,13 +198,10 @@ def bluetooth_known_devices():
     """Every device we've paired before, each tagged with whether it's connected
     right now - used for the "known devices" list in the Bluetooth menu.
 
-    Filtered by "Trusted" rather than "Paired": confirmed live that some devices
-    (AirPods) have BlueZ flip their own "Paired" property back to false the
-    moment they disconnect, even though nothing about the pairing a user cares
-    about actually changed - a plain `connect` afterwards still succeeds with no
-    re-pairing needed. "Trusted" (set once by bluetooth_pair() right after a
-    successful pair) stays true regardless, and is what actually gates BlueZ's
-    own auto-reconnect behavior anyway."""
+    Filtered by "Trusted" rather than "Paired": confirmed live that AirPods had
+    BlueZ flip "Paired" back to false on disconnect. That was most likely an
+    LE-only bond (no classic link key stored), which setup_pi.sh now prevents
+    via ControllerMode=bredr - "Trusted" stays the safer filter regardless."""
     r = _run(["bluetoothctl", "devices", "Trusted"])
     devices = _parse_devices(r.stdout) if r.returncode == 0 else []
     rc = _run(["bluetoothctl", "devices", "Connected"])

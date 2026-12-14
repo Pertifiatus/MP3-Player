@@ -142,6 +142,24 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 
+# --- BlueZ: classic-only (BR/EDR) controller mode, for AirPods reconnect ---
+# AirPods are dual-mode; in BlueZ's default "dual" mode they tend to bond over
+# LE only, so no classic link key gets stored ("Paired" flips back to "no" on
+# disconnect) and every reconnect needs a fresh pair - A2DP is BR/EDR-only.
+# bredr forces a classic bond. Costs BLE, which nothing in this project uses.
+# JustWorksRepairing=always: accept a re-pair silently if the headset ever
+# drops its own key. Takes effect on bluetooth.service restart; devices
+# paired before this change must be removed + paired once more.
+for kv in "ControllerMode = bredr" "JustWorksRepairing = always"; do
+    key="${kv%% *}"
+    if grep -qE "^#?\s*$key\s*=" /etc/bluetooth/main.conf; then
+        sudo sed -i -E "s|^#?\s*$key\s*=.*|$kv|" /etc/bluetooth/main.conf
+    else
+        sudo sed -i "/^\[General\]/a $kv" /etc/bluetooth/main.conf
+    fi
+done
+sudo systemctl restart bluetooth
+
 sudo cp "$SCRIPT_DIR/mp3player.service" /etc/systemd/system/
 sudo cp "$SCRIPT_DIR/charge_control.service" /etc/systemd/system/
 sudo cp "$SCRIPT_DIR/led_service.service" /etc/systemd/system/
