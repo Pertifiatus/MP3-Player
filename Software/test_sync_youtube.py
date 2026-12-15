@@ -79,6 +79,68 @@ def test_aborted_sync_keeps_progress_and_old_playlists():
         assert _manifest() == {"A": ["ok1", "ok3"], "B": ["ok2"]}
 
 
+def _files(tmp):
+    return sorted(f for _, _, fs in os.walk(os.path.join(tmp, "music")) for f in fs)
+
+
+def test_shared_track_downloaded_once_and_survives_delete():
+    with tempfile.TemporaryDirectory() as tmp:
+        _setup(tmp, {"A": ["ok1"], "B": ["ok1", "ok2"]})
+        s.sync_library(lambda *a: None)
+        assert _files(tmp) == ["ok1.opus", "ok2.opus"], "ok1 must be fetched once"
+        s.delete_playlist("A")
+        assert _manifest() == {"B": ["ok1", "ok2"]}
+        assert _files(tmp) == ["ok1.opus", "ok2.opus"], "B still uses A's copy of ok1"
+        s.delete_playlist("B")
+        assert _files(tmp) == [] and os.listdir(os.path.join(tmp, "music")) == []
+
+
+def test_vanished_playlist_is_pruned_but_not_on_empty_listing():
+    with tempfile.TemporaryDirectory() as tmp:
+        _setup(tmp, {"A": ["ok1"], "B": ["ok2"]})
+        s.sync_library(lambda *a: None)
+        _setup(tmp, {})  # API hiccup / no public playlists: keep everything
+        s.sync_library(lambda *a: None)
+        assert _files(tmp) == ["ok1.opus", "ok2.opus"]
+        _setup(tmp, {"B": ["ok2"]})  # A deleted on YouTube
+        s.sync_library(lambda *a: None)
+        assert _manifest() == {"B": ["ok2"]} and _files(tmp) == ["ok2.opus"]
+
+
+def test_consecutive_failures_abort_but_keep_progress():
+    with tempfile.TemporaryDirectory() as tmp:
+        bads = [f"bad{n}" for n in range(s.MAX_CONSECUTIVE_FAILURES)]
+        _setup(tmp, {"P": ["ok1"] + bads + ["ok2"]})
+        try:
+            s.sync_library(lambda *a: None)
+            assert False, "should abort"
+        except RuntimeError as e:
+            assert "in Folge" in str(e)
+        assert _manifest() == {"P": ["ok1"]}, "ok2 never attempted, ok1 kept"
+
+
+def test_expired_refresh_token_unlinks():
+    import io, urllib.error
+    tok = os.path.join(tempfile.mkdtemp(), "tok.json")
+    with open(tok, "w") as f:
+        json.dump({"access_token": "x", "refresh_token": "r", "expires_at": 0}, f)
+
+    def dead_post(url, params):
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b'{"error": "invalid_grant"}'))
+
+    orig = s.TOKEN_PATH, s._post, s._load_credentials
+    s.TOKEN_PATH, s._post, s._load_credentials = tok, dead_post, lambda: {"client_id": "i", "client_secret": "c"}
+    try:
+        try:
+            s._access_token()
+            assert False, "should raise"
+        except RuntimeError as e:
+            assert "neu verknuepfen" in str(e)
+        assert not os.path.exists(tok), "dead token must be removed"
+    finally:
+        s.TOKEN_PATH, s._post, s._load_credentials = orig
+
+
 if __name__ == "__main__":
     tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
     for t in tests:

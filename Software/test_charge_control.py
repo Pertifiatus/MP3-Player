@@ -11,6 +11,11 @@ if "smbus2" not in sys.modules:
     stub.i2c_msg = object
     sys.modules["smbus2"] = stub
 
+import os
+import tempfile
+
+import charge_control
+import settings
 from charge_control import band_current_ma, SLOW_MA, NORMAL_MA
 
 
@@ -28,6 +33,17 @@ def test_mid_soc_is_normal():
     assert band_current_ma(20) == NORMAL_MA  # boundary itself belongs to the normal band
     assert band_current_ma(50) == NORMAL_MA
     assert band_current_ma(80) == NORMAL_MA  # boundary itself belongs to the normal band
+
+
+def test_charge_limit_setting_picks_voltage():
+    path = os.path.join(tempfile.mkdtemp(), "settings.json")
+    charge_control.Settings = lambda: settings.Settings(path)
+    try:
+        assert charge_control.charge_voltage_v() == charge_control.FULL_VOLTAGE_V
+        settings.Settings(path).set("about", "charge_limit", True)
+        assert charge_control.charge_voltage_v() == charge_control.LIMIT_VOLTAGE_V
+    finally:
+        charge_control.Settings = settings.Settings
 
 
 if __name__ == "__main__":

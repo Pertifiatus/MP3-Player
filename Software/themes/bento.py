@@ -124,7 +124,7 @@ def _home(img, draw, view, status):
     if resume:
         _cover(img, resume.cover, (26, 96), 48)
         _put(draw, box, (82, 110), resume.label, _g(12), TEXT, "lm")
-        _put(draw, box, (82, 128), "Fortsetzen", _g(10, 500), LIME, "lm")
+        _put(draw, box, (82, 128), resume.sub.split(" · ")[0], _g(10, 500), LIME, "lm")
     else:
         _put(draw, box, (83, 112), "Mini-", _g(13), DIM)
         _put(draw, box, (83, 130), "Musikplayer", _g(13), DIM)

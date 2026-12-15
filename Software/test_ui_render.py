@@ -495,6 +495,29 @@ def test_pixelhaus_renders_without_its_asset():
         pixelhaus._house.cache_clear()
 
 
+def test_mode_icon_shows_in_every_design_then_goes_away():
+    import time
+    s = make_state()
+    s.playlist_open()
+    s.now_playing.toggle()  # paused: nothing else moves between the two renders
+    for key, _ in ui_state.THEME_CHOICES:
+        assert key in ui_render.MODE_BADGE
+        s.settings.set("display", "theme", key)
+        s.led_mode_cue = None
+        ui_render.render(s)
+        for mode in ("skip", "volume"):
+            s.led_mode_cue = {"mode": mode, "ts": time.time()}
+            img = ui_render.render(s)
+            center = [img.getpixel((x, 120)) for x in range(84, 156)]
+            assert len(set(center)) > 1 and ui_render.MODE_BADGE[key][1] in center, (key, mode)
+            assert ui_render.animating(s)
+        s.led_mode_cue = {"mode": "skip", "ts": time.time() - 5}
+        assert ui_render.ui_views.mode_icon(s) is None
+    s.led_mode_cue = {"mode": "skip", "ts": time.time()}
+    s.screen = ui_state.SCREEN_HOME
+    assert ui_render.ui_views.mode_icon(s) is None, "player only"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in list(globals().items()) if k.startswith("test_")]
     for t in tests:

@@ -137,6 +137,7 @@ SETTINGS_ITEMS = {
         {"key": "bluetooth_menu", "label": "Bluetooth", "type": "action"},
         {"key": "audio_output", "label": "Audioausgang", "type": "choice",
          "choices": [("bluetooth", "Bluetooth"), ("jack", "Klinke")]},
+        {"key": "background_playback", "label": "Hintergrundmusik", "type": "toggle"},
     ],
     "sync": [
         {"key": "account", "label": "Konto", "type": "action"},
@@ -154,6 +155,7 @@ SETTINGS_ITEMS = {
         {"key": "flip_to_pause", "label": "Umdrehen = Pause", "type": "toggle"},
     ],
     "about": [
+        {"key": "charge_limit", "label": "Laden bis 80%", "type": "toggle"},
         {"key": "version", "label": "Version", "type": "info", "detail": VERSION_STRING},
     ],
 }
@@ -168,6 +170,11 @@ ENCODER_MODE_VOLUME = "volume"
 
 SCRUB_STEP_S = 5.0
 SHAKE_COOLDOWN_S = 1.5  # one shake spans several IMU polls - shuffle only once
+# Flip to pause: at once within FLIP_INSTANT_DEG of lying flat on the display, else
+# after a wait growing to FLIP_MAX_DELAY_S at FLIP_MAX_DEG. Beyond that: not face-down.
+FLIP_INSTANT_DEG = 5.0
+FLIP_MAX_DEG = 45.0
+FLIP_MAX_DELAY_S = 3.0
 
 # Home screen's "hold Play/Pause" gesture - see UIState.quick_connect_*() below.
 QUICK_CONNECT_HOLD_S = 2.0
@@ -241,12 +248,14 @@ class UIState:
         self.now_playing = None
         self.last_played = self._load_last_played()  # (playlist_idx, track_idx) or None
         self.shuffle = False
+        self.library_stale = False  # set by SyncWorker's thread; main loop then calls reload_library()
         self.imu = None  # set by main.py after QMI8658() succeeds, else stays None
         self.battery_pct = None  # 0-100 or None (gauge unavailable/not yet read); set by main.py from MAX17048
         self.charging = False  # set by main.py from RT9466.read_status() == "charging"
         self.battery_watts = None  # approx. charge power (VCELL * commanded ICHG), only while charging
         self.battery_eta_min = None  # smoothed estimated minutes remaining, only while NOT charging
         self.flip_paused = False  # paused by turning the device face-down -> resume when turned back
+        self.flip_since = None  # monotonic time the device turned face-down, None = it is not
         self.last_shake = -1e9  # monotonic time of the last shake-shuffle (cooldown)
         self.led_mode_cue = None  # {"mode", "ts"}, published to the LED service by main.py
         self.wifi_connected = False  # set by main.py from connectivity.wifi_known_connections()
@@ -317,6 +326,7 @@ class UIState:
         self.playlist_manage_idx = None
         self.playlist_manage_detail_sel = 0
         self.playlist_manage_confirm_delete = False
+        self.sync_confirm_unlink = False  # "Konto" row armed: next click unlinks
 
         # The WLAN/Bluetooth toggles must reflect what the radios are actually
         # doing, not just whatever was last written to settings.json - e.g. if
@@ -362,8 +372,10 @@ class UIState:
         if self.last_played:
             pl_idx, tr_idx = self.last_played
             track = LIBRARY[pl_idx][1][tr_idx]
+            np = self.now_playing
+            verb = "Fortsetzen" if np is None else "Läuft gerade" if np.playing else "Pausiert"
             items.append({"key": "resume", "label": track[0],
-                          "sub": f"Fortsetzen · {LIBRARY[pl_idx][0]}",
+                          "sub": f"{verb} · {LIBRARY[pl_idx][0]}",
                           "icon": ">", "color": PLAYLIST_COLORS[pl_idx % len(PLAYLIST_COLORS)],
                           "seed": f"tr-{LIBRARY[pl_idx][0]}-{track[0]}"})
         items.append({"key": "settings", "label": "Einstellungen", "sub": "WLAN, Bluetooth, mehr", "icon": "⚙"})
@@ -382,10 +394,15 @@ class UIState:
             self.screen = SCREEN_SETTINGS_ROOT
             self.settings_root_sel = 0
         elif item["key"] == "resume":
+            self._open_player()
+
+    def _open_player(self):
+        """Back to the track still loaded in the background, else start last_played."""
+        if self.now_playing is None:
             pl_idx, tr_idx = self.last_played
-            self.current_playlist_idx = pl_idx
             self.now_playing = NowPlaying(LIBRARY[pl_idx][1], tr_idx, pl_idx)
-            self.screen = SCREEN_PLAYING
+        self.current_playlist_idx = self.now_playing.playlist_idx
+        self.screen = SCREEN_PLAYING
 
     # --- home: "Quick Connect" (hold Play/Pause) ------------------------------
     # Same hold-threshold shape as power_button.py's shutdown hold, just as state
@@ -408,6 +425,8 @@ class UIState:
         if self.qc_phase == "hold":
             self.qc_active = False
             self.qc_phase = None
+            if self.now_playing:  # short press with background music = plain play/pause
+                self.now_playing.toggle()
 
     def quick_connect_tick(self):
         """Call every main-loop iteration while qc_phase=="hold". Returns True
@@ -442,10 +461,9 @@ class UIState:
 
     def quick_connect_done(self, success, error=None):
         if success:
-            pl_idx, tr_idx = self.last_played
-            self.current_playlist_idx = pl_idx
-            self.now_playing = NowPlaying(LIBRARY[pl_idx][1], tr_idx, pl_idx)
-            self.screen = SCREEN_PLAYING
+            self._open_player()
+            if not self.now_playing.playing:
+                self.now_playing.toggle()
             self.qc_active = False
             self.qc_phase = None
         else:
@@ -490,12 +508,15 @@ class UIState:
         self._set_last_played((self.current_playlist_idx, self.playlist_sel))
         self.screen = SCREEN_PLAYING
 
-    def apply_motion(self, face_down, shake, now):
+    def apply_motion(self, down_off, shake, now):
         """Shake = shuffle (once per SHAKE_COOLDOWN_S), face-down = pause; turning
-        it back resumes only a pause the flip caused. Returns True if a redraw is due."""
+        it back resumes only a pause the flip caused. down_off: degrees away from lying
+        flat on the display, None while moving (angle unreliable - leaves pause and
+        wait as they are). Returns True if a redraw is due."""
         np = self.now_playing
         if np is None or self.screen != SCREEN_PLAYING:
             self.flip_paused = False
+            self.flip_since = None
             return False
         dirty = False
         if (shake and self.settings.get("motion", "shake_to_shuffle")
@@ -504,16 +525,67 @@ class UIState:
             np.skip(1, shuffle=True)
             self.shuffle = True
             dirty = True
-        if self.settings.get("motion", "flip_to_pause"):
-            if face_down and np.playing:
-                np.toggle()
-                self.flip_paused = dirty = True
-            elif not face_down and self.flip_paused:
-                self.flip_paused = False
-                if not np.playing:
+        if self.settings.get("motion", "flip_to_pause") and down_off is not None:
+            if down_off <= FLIP_MAX_DEG:
+                if self.flip_since is None:
+                    self.flip_since = now
+                delay = FLIP_MAX_DELAY_S * max(0.0, (down_off - FLIP_INSTANT_DEG) / (FLIP_MAX_DEG - FLIP_INSTANT_DEG))
+                if np.playing and now - self.flip_since >= delay - 1e-6:
                     np.toggle()
-                    dirty = True
+                    self.flip_paused = dirty = True
+            else:
+                self.flip_since = None
+                if self.flip_paused:
+                    self.flip_paused = False
+                    if not np.playing:
+                        np.toggle()
+                        dirty = True
         return dirty
+
+    def play_pause(self):
+        """Play/Pause button on any screen. On Home without headphones connected the
+        press may become a Quick Connect hold, so the toggle waits for the release
+        (see quick_connect_release). Returns True if it did something."""
+        if self.now_playing and (self.screen != SCREEN_HOME or self.bt_connected):
+            self.now_playing.toggle()
+            return True
+        if self.screen == SCREEN_HOME:
+            self.quick_connect_press()
+            return True
+        return False
+
+    def stop(self):
+        """Stop button: "back" in every menu; on Home (nowhere left to go back to)
+        it stops background music. Returns True if it did something."""
+        if self.screen != SCREEN_HOME:
+            self.back()
+            return True
+        if self.now_playing is None:
+            return False
+        self.now_playing = None
+        return True
+
+    def reload_library(self):
+        """Re-read library.json while music may be playing. A sync can add, drop or
+        reorder playlists, so now_playing/last_played are re-found by playlist name +
+        file; a track that is gone is dropped. Call from the main thread only - the
+        renderer and PlaybackSync index LIBRARY without a lock."""
+        def ident(pl, tr):
+            return LIBRARY[pl][0], LIBRARY_FILES[pl][tr] or LIBRARY[pl][1][tr][0]
+        np = self.now_playing
+        playing = ident(np.playlist_idx, np.index) if np else None
+        last = ident(*self.last_played) if self.last_played else None
+        reload_library()
+        where = {ident(p, t): (p, t) for p, pl in enumerate(LIBRARY) for t in range(len(pl[1]))}
+        self._set_last_played(where.get(last))
+        if np and playing in where:
+            np.playlist_idx, np.index = where[playing]
+            np.tracks = LIBRARY[np.playlist_idx][1]
+        else:
+            self.now_playing = None
+        self.library_sel = min(self.library_sel, len(LIBRARY) - 1)
+        self.current_playlist_idx = min(self.current_playlist_idx, len(LIBRARY) - 1)
+        self.playlist_sel = min(self.playlist_sel, len(LIBRARY[self.current_playlist_idx][1]) - 1)
 
     def note_now_playing(self):
         """Keeps last_played (Home's "Fortsetzen" tile, Quick Connect, and
@@ -539,9 +611,11 @@ class UIState:
     def settings_root_open(self):
         self.settings_category = SETTINGS_CATEGORIES[self.settings_root_sel]["key"]
         self.settings_detail_sel = 0
+        self.sync_confirm_unlink = False
         self.screen = SCREEN_SETTINGS_DETAIL
 
     def settings_detail_move(self, direction):
+        self.sync_confirm_unlink = False
         items = SETTINGS_ITEMS[self.settings_category]
         self.settings_detail_sel = (self.settings_detail_sel + direction) % len(items)
 
@@ -569,6 +643,12 @@ class UIState:
     def _settings_action(self, key):
         if key == "account":
             if sync_youtube.is_account_linked():
+                # Same confirm-then-commit gesture as "Playlist loeschen":
+                # re-linking means a full device-flow login on a phone.
+                if not self.sync_confirm_unlink:
+                    self.sync_confirm_unlink = True
+                    return
+                self.sync_confirm_unlink = False
                 sync_youtube.unlink_account()
                 self.settings.set("sync", "account_linked", False)
             else:
@@ -1002,7 +1082,8 @@ class UIState:
     # --- back navigation ---------------------------------------------------
     def back(self):
         if self.screen == SCREEN_PLAYING:
-            self.now_playing = None
+            if not self.settings.get("connectivity", "background_playback"):
+                self.now_playing = None
             self.screen = SCREEN_HOME
         elif self.screen == SCREEN_PLAYLIST:
             self.screen = SCREEN_LIBRARY

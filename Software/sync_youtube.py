@@ -64,6 +64,8 @@ DEVICE_CODE_URL = "https://oauth2.googleapis.com/device/code"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 SCOPE = "https://www.googleapis.com/auth/youtube.readonly"
 PLAYLISTS_API = "https://www.googleapis.com/youtube/v3/playlists"
+# Downloads failing back-to-back = rate limit; abort instead of sleeping through the rest.
+MAX_CONSECUTIVE_FAILURES = 5
 
 
 class NoCredentialsError(Exception):
@@ -143,12 +145,22 @@ def _access_token():
         return token["access_token"]
 
     creds = _load_credentials()
-    resp = _post(TOKEN_URL, {
-        "client_id": creds["client_id"],
-        "client_secret": creds["client_secret"],
-        "refresh_token": token["refresh_token"],
-        "grant_type": "refresh_token",
-    })
+    try:
+        resp = _post(TOKEN_URL, {
+            "client_id": creds["client_id"],
+            "client_secret": creds["client_secret"],
+            "refresh_token": token["refresh_token"],
+            "grant_type": "refresh_token",
+        })
+    except urllib.error.HTTPError as e:
+        # invalid_grant = refresh token revoked/expired (an OAuth app still in
+        # "Testing" status gets refresh tokens that die after 7 days). Drop
+        # the dead token so the "Konto" row offers a fresh login instead of
+        # every sync failing with a bare "HTTP Error 400".
+        if e.code == 400 and json.loads(e.read() or b"{}").get("error") == "invalid_grant":
+            unlink_account()
+            raise RuntimeError("Anmeldung abgelaufen - Konto neu verknuepfen")
+        raise
     token["access_token"] = resp["access_token"]
     token["expires_at"] = int(time.time()) + resp["expires_in"]
     with open(TOKEN_PATH, "w") as f:
@@ -292,8 +304,17 @@ def sync_library(progress_callback, excluded=()):
     already_synced = _previously_synced_tracks(old_manifest_by_name)
 
     playlists = [p for p in all_playlists if p[1] not in excluded]
-    video_ids_by_playlist = [_playlist_video_ids(pid) for pid, _, _ in playlists]
+    video_ids_by_playlist = []
+    for n, (pid, title, _) in enumerate(playlists, 1):
+        # Listing is one request per playlist - without this the screen sat at
+        # 0 with no hint what it was doing for that whole stretch.
+        progress_callback(0, 1, f"Lese Playlist {n}/{len(playlists)}: {title}")
+        video_ids_by_playlist.append(_playlist_video_ids(pid))
     total = sum(len(ids) for ids in video_ids_by_playlist)
+    if not total:
+        # ui_state.sync_done() waits for current >= total; with nothing to
+        # download no callback would ever fire and the screen sat at 0/1.
+        progress_callback(0, 0, "Keine Lieder in oeffentlichen Playlists")
 
     # Not-yet-reached playlists start out as their old manifest entry, so the
     # per-track writes below never drop already-synced tracks from library.json
@@ -303,53 +324,80 @@ def sync_library(progress_callback, excluded=()):
     manifest += [old_manifest_by_name[title] for _, title, _ in all_playlists
                  if title in excluded and title in old_manifest_by_name]
     failed = []  # (video_id, error message)
+    consecutive_failures = 0
     i = 0
     for pl_idx, ((playlist_id, title, cover_url), video_ids) in enumerate(zip(playlists, video_ids_by_playlist)):
         out_dir = os.path.join(MUSIC_DIR, _safe_filename(title))
         os.makedirs(out_dir, exist_ok=True)
+        cover_path = os.path.join(out_dir, "cover.jpg")
+        # ponytail: a changed playlist cover only shows up after deleting
+        # cover.jpg (or the playlist) - re-fetching it every sync wasn't worth it.
         manifest[pl_idx] = {"name": title, "tracks": [],
-                            "cover": _download_image(cover_url, os.path.join(out_dir, "cover.jpg"))}
+                            "cover": cover_path if os.path.exists(cover_path)
+                            else _download_image(cover_url, cover_path)}
 
-        for video_id in video_ids:
-            i += 1
-            existing = already_synced.get(video_id)
-            if existing and os.path.exists(existing["file"]):
-                manifest[pl_idx]["tracks"].append(existing)
-                progress_callback(i, total, f"{existing['artist']} - {existing['title']} (bereits vorhanden)")
-                continue
+        # No "preferredcodec" - that forces FFmpegExtractAudio to transcode
+        # (e.g. Opus/WebM -> AAC) even though the source is already audio-only,
+        # which is a full re-encode: measured ~60-90s/track of Pi CPU time
+        # instead of the ~1s a plain container remux takes. Audio playback
+        # isn't implemented yet (see CLAUDE.md, ES8388), so there's no reason
+        # to force a specific codec here - keep whatever YouTube served.
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(out_dir, "%(title)s.%(ext)s"),
+            "postprocessors": [{"key": "FFmpegExtractAudio"}],
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            # Without any delay, a real library (11 playlists, hundreds of
+            # tracks) triggers YouTube's abuse detection within the first
+            # couple dozen requests - confirmed live: every subsequent
+            # video came back "rate-limited... for up to an hour" for the
+            # rest of that sync. yt-dlp's own `-t sleep` preset uses 10-20s;
+            # halved (14.12.2026) since MAX_CONSECUTIVE_FAILURES now stops a
+            # blocked sync early. Raise again if syncs keep hitting that abort.
+            "sleep_interval_requests": 0.75,
+            "sleep_interval": 5,
+            "max_sleep_interval": 10,
+            # Needed for videos whose formats are signature-protected - without
+            # it yt-dlp silently has fewer formats available and can fail
+            # entirely (~42% of a real playlist in testing). Also needs the
+            # yt-dlp-ejs package (pulled in by `yt-dlp[default]`).
+            "js_runtimes": {"deno": {"path": DENO_PATH}},
+            **_yt_dlp_cookie_opts(),
+        }
+        # One instance per playlist (outtmpl differs per folder), not per track.
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            for video_id in video_ids:
+                i += 1
+                # already_synced also gains every track downloaded earlier in
+                # this same sync, so a song in two playlists is fetched once.
+                existing = already_synced.get(video_id)
+                if existing and os.path.exists(existing["file"]):
+                    manifest[pl_idx]["tracks"].append(existing)
+                    progress_callback(i, total, f"{existing['artist']} - {existing['title']} (bereits vorhanden)")
+                    continue
 
-            # No "preferredcodec" - that forces FFmpegExtractAudio to transcode
-            # (e.g. Opus/WebM -> AAC) even though the source is already audio-only,
-            # which is a full re-encode: measured ~60-90s/track of Pi CPU time
-            # instead of the ~1s a plain container remux takes. Audio playback
-            # isn't implemented yet (see CLAUDE.md, ES8388), so there's no reason
-            # to force a specific codec here - keep whatever YouTube served.
-            ydl_opts = {
-                "format": "bestaudio/best",
-                "outtmpl": os.path.join(out_dir, "%(title)s.%(ext)s"),
-                "postprocessors": [{"key": "FFmpegExtractAudio"}],
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
-                # Without any delay, a real library (11 playlists, hundreds of
-                # tracks) triggers YouTube's abuse detection within the first
-                # couple dozen requests - confirmed live: every subsequent
-                # video came back "rate-limited... for up to an hour" for the
-                # rest of that sync. Same values yt-dlp's own `-t sleep`
-                # preset uses (see `yt-dlp --help`).
-                "sleep_interval_requests": 0.75,
-                "sleep_interval": 10,
-                "max_sleep_interval": 20,
-                # Needed for videos whose formats are signature-protected - without
-                # it yt-dlp silently has fewer formats available and can fail
-                # entirely (~42% of a real playlist in testing). Also needs the
-                # yt-dlp-ejs package (pulled in by `yt-dlp[default]`).
-                "js_runtimes": {"deno": {"path": DENO_PATH}},
-                **_yt_dlp_cookie_opts(),
-            }
-            try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                try:
                     info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=True)
+                except yt_dlp.DownloadError as e:
+                    # region-locked/deleted/private-since-listed/rate-limited - skip,
+                    # keep syncing, but count it: these used to vanish silently
+                    # (23.09.2026: 2 of several hundred tracks actually landed).
+                    failed.append((video_id, str(e)))
+                    print(f"sync: {video_id} fehlgeschlagen: {e}", flush=True)
+                    progress_callback(i, total, f"{video_id} (fehlgeschlagen)")
+                    consecutive_failures += 1
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                        # Almost always YouTube's rate limit ("for up to an
+                        # hour") - every remaining track would fail too, each
+                        # after a 10-20s sleep. Stop; the next sync picks up
+                        # whatever is still missing.
+                        _write_manifest(manifest)
+                        raise RuntimeError(f"{consecutive_failures} Fehler in Folge, YouTube blockt vermutlich - "
+                                           f"spaeter erneut synchronisieren ({str(e)[:60]})")
+                    continue
+                consecutive_failures = 0
                 track_title = info.get("title", video_id)
                 artist = info.get("uploader") or "Unbekannt"
                 duration = int(info.get("duration") or 0)
@@ -357,21 +405,19 @@ def sync_library(progress_callback, excluded=()):
                 cover_path = _download_image(
                     _pick_track_thumbnail_url(info), os.path.splitext(file_path)[0] + ".jpg"
                 )
-                manifest[pl_idx]["tracks"].append(
-                    {"video_id": video_id, "title": track_title, "artist": artist, "duration": duration,
-                     "file": file_path, "cover": cover_path}
-                )
+                track = {"video_id": video_id, "title": track_title, "artist": artist, "duration": duration,
+                         "file": file_path, "cover": cover_path}
+                manifest[pl_idx]["tracks"].append(track)
+                already_synced[video_id] = track
                 _write_manifest(manifest)
                 progress_callback(i, total, f"{artist} - {track_title}")
-            except yt_dlp.DownloadError as e:
-                # region-locked/deleted/private-since-listed/rate-limited - skip,
-                # keep syncing, but count it: these used to vanish silently
-                # (23.09.2026: 2 of several hundred tracks actually landed).
-                failed.append((video_id, str(e)))
-                print(f"sync: {video_id} fehlgeschlagen: {e}", flush=True)
-                progress_callback(i, total, f"{video_id} (fehlgeschlagen)")
 
     _write_manifest(manifest)
+    # Only after a sync that ran to the end, and never off an empty playlist
+    # listing (an API hiccup must not wipe the whole library): drop audio of
+    # playlists that vanished/were renamed on YouTube, plus leftover .part files.
+    if all_playlists:
+        _prune_unreferenced(manifest)
     return failed, total
 
 
@@ -387,16 +433,30 @@ def _write_manifest(manifest):
 def delete_playlist(name):
     """Removes a playlist's downloaded audio/covers and drops it from
     library.json - unlike excluding it from sync (see sync_library's
-    `excluded` param), this actually frees the disk space. The caller
-    (ui_state.py) is responsible for reloading LIBRARY/LIBRARY_COVERS/
-    LIBRARY_FILES afterward - this module doesn't know about that state."""
+    `excluded` param), this actually frees the disk space. Files another
+    playlist still uses (a song in both - stored once, in whichever folder
+    downloaded it first) are kept. The caller (ui_state.py) is responsible
+    for reloading LIBRARY/LIBRARY_COVERS/LIBRARY_FILES afterward - this
+    module doesn't know about that state."""
     manifest_by_name = _previous_manifest_by_name()
     manifest_by_name.pop(name, None)
-    with open(LIBRARY_MANIFEST_PATH, "w") as f:
-        json.dump(list(manifest_by_name.values()), f, indent=2)
+    manifest = list(manifest_by_name.values())
+    _write_manifest(manifest)
+    _prune_unreferenced(manifest)
 
-    out_dir = os.path.join(MUSIC_DIR, _safe_filename(name))
-    shutil.rmtree(out_dir, ignore_errors=True)
+
+def _prune_unreferenced(manifest):
+    """Delete every file under MUSIC_DIR that no track/cover in `manifest`
+    points at, then any folders left empty."""
+    keep = {os.path.realpath(p) for pl in manifest
+            for p in [pl.get("cover")] + [x for t in pl["tracks"] for x in (t["file"], t.get("cover"))] if p}
+    for root, dirs, files in os.walk(MUSIC_DIR, topdown=False):
+        for f in files:
+            path = os.path.join(root, f)
+            if os.path.realpath(path) not in keep:
+                os.remove(path)
+        if root != MUSIC_DIR and not os.listdir(root):
+            os.rmdir(root)
 
 
 def free_space_gb():

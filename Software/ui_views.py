@@ -10,6 +10,7 @@ the BT toggle, the "display" settings category, ...) and Item.tone whether it
 is active ("accent"), inactive ("muted") or destructive ("danger") - each design
 maps that to its own colors/objects (Klassik: badge color, Pixelhaus: a room).
 """
+import time
 from dataclasses import dataclass
 from typing import ClassVar, Optional
 
@@ -219,6 +220,8 @@ def _setting_row(cat, item, state):
         return SettingRow(label, kind, item["detail"])
     if key == "account":
         linked = bool(state.settings.get("sync", "account_linked"))
+        if linked and state.sync_confirm_unlink:
+            return SettingRow("Entkoppeln?", kind, "Nochmal druecken")
         return SettingRow(label, kind, "Verknuepft" if linked else "Verbinden →", on=linked)
     if key in ("bluetooth_menu", "wifi_menu"):
         on = bool(state.settings.get("connectivity", "bluetooth" if key == "bluetooth_menu" else "wifi"))
@@ -393,6 +396,22 @@ def status(state):
                       bool(s.get("connectivity", "bluetooth")), state.bt_connected,
                       show_labels=((state.screen == ui_state.SCREEN_HOME and state.home_sel == 0)
                                    or state.screen == ui_state.SCREEN_PLAYING))
+
+
+MODE_ICON_HOLD_S = 0.9
+MODE_ICON_FADE_S = 0.3
+
+
+def mode_icon(state):
+    """(icon name, opacity 0..1) right after a knob click switched skip/volume in the
+    player, else None. Same cue the status LEDs use."""
+    cue = state.led_mode_cue
+    if state.screen != ui_state.SCREEN_PLAYING or not cue or cue["mode"] not in ("skip", "volume"):
+        return None
+    t = time.time() - cue["ts"]
+    if not 0 <= t < MODE_ICON_HOLD_S + MODE_ICON_FADE_S:
+        return None
+    return cue["mode"], min(1.0, 1.0 - (t - MODE_ICON_HOLD_S) / MODE_ICON_FADE_S)
 
 
 def quick_connect(state):

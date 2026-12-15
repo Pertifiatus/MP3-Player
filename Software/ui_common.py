@@ -460,6 +460,14 @@ def icon(draw, name, cx, cy, size, color):
     elif name == "pause":
         draw.rectangle([*p(-6, -7), *p(-2, 7)], fill=color)
         draw.rectangle([*p(2, -7), *p(6, 7)], fill=color)
+    elif name == "skip":
+        for x in (-8, -1):
+            draw.polygon([p(x, -6), p(x + 7, 0), p(x, 6)], fill=color)
+        draw.rectangle([*p(6, -6), *p(8, 6)], fill=color)
+    elif name == "volume":
+        draw.polygon([p(-8, -2.5), p(-5, -2.5), p(-1, -6.5), p(-1, 6.5), p(-5, 2.5), p(-8, 2.5)], fill=color)
+        for r in (4, 8):
+            draw.arc([*p(-r, -r), *p(r, r)], -42, 42, fill=color, width=lw)
     elif name == "gear":
         pts = [p((8 if k % 2 == 0 else 5.8) * math.cos(math.pi * k / 8),
                  (8 if k % 2 == 0 else 5.8) * math.sin(math.pi * k / 8)) for k in range(16)]

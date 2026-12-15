@@ -7,15 +7,17 @@ needs PWM+DMA hardware access, which needs root:
 
 LEDs 0-5 are status LEDs (battery x4, WiFi, Bluetooth), rendered by
 led_status.status_frame(): dark by default, shown by tilting the device (IMU
-gesture), plus short fades on WiFi/BT changes and on the knob-mode cue.
+gesture), plus short fades on WiFi/BT changes and on the knob-mode cue, and a
+sparkle on the shuffle button (mode_cue "shuffle").
 main.py publishes wifi/bt/mode_cue via /dev/shm (led_status.read_status).
-LEDs 6-8 (BUTTON_LEDS) follow the off/static/battery mode from settings.json
-(re-read every SETTINGS_INTERVAL_S). Brightness (1-5) scales everything.
+LEDs 6-8 (BUTTON_LEDS) stay permanently off: the controller is never taken out of
+its default MODE_OFF, so refresh() writes them black (user request, 15.12.2026).
+Brightness (1-5, re-read every SETTINGS_INTERVAL_S) scales the status LEDs.
 """
 import time
 
-from led_control import LEDController, COLOR_PRESETS, MODE_OFF, MODE_STATIC, MODE_BATTERY
-from led_status import read_status, status_frame, tilt_deg, tilt_level, cue_level, TiltGate
+from led_control import LEDController
+from led_status import read_status, status_frame, tilt_deg, tilt_level, cue_level, sparkle_frame, TiltGate
 from max17048 import MAX17048
 from settings import Settings
 
@@ -51,7 +53,7 @@ def main():
     ema = None            # smoothed accel (x, y, z)
     battery_pct = None
     last_soc = last_cfg = -1e9
-    led = {"enabled": True, "mode": "static", "color_index": 0, "brightness": 3}
+    led = {"enabled": True, "brightness": 3}
     tilt_enabled = True
     status = read_status()
     prev = {"wifi": status["wifi"], "bt": status["bt"]}   # first read is a baseline, not a change
@@ -71,13 +73,6 @@ def main():
             tilt_enabled = cfg["motion"]["tilt_leds"]
             status = read_status()
             leds.brightness = led["brightness"]
-            if not led["enabled"]:
-                leds.mode = MODE_OFF
-            elif led["mode"] == "battery":
-                leds.mode = MODE_BATTERY
-            else:
-                leds.mode = MODE_STATIC
-                leds.color = COLOR_PRESETS[led["color_index"]]
 
             for k in ("wifi", "bt"):
                 if status[k] != prev[k]:
@@ -105,10 +100,6 @@ def main():
             if ema is not None:
                 tilt = gate.update(tilt_level(tilt_deg(ema)), now)
 
-        if leds.mode == MODE_BATTERY and battery_pct is None:
-            leds.mode = MODE_STATIC
-            leds.color = (40, 40, 40)  # dim grey: "on but no battery data yet"
-
         if not led["enabled"] or not status["screen_on"]:  # display asleep -> status LEDs dark
             frame = [_BLACK] * 6
         else:
@@ -120,9 +111,11 @@ def main():
                 wifi_cue=cue_level(now - cue_start["wifi"]) if cue_start["wifi"] is not None else 0.0,
                 bt_cue=cue_level(now - cue_start["bt"]) if cue_start["bt"] is not None else 0.0,
                 tilt=tilt, mode_cue=mode_cue, now=now)
+            if mode_cue and mode_cue[0] == "shuffle":  # replaces the frame: stars need dark around them
+                frame = sparkle_frame(now - mode_start, seed=str(last_ts)) or frame
             frame = [leds._apply_brightness(c) for c in frame]  # scale once, here
         leds.set_status(frame)
-        leds.refresh(battery_pct=battery_pct)
+        leds.refresh()
 
         time.sleep(max(0.0, LOOP_S - (time.monotonic() - t0)))
 

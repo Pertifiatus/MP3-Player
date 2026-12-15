@@ -4,6 +4,7 @@ Index 0-3 battery, 4 WiFi, 5 Bluetooth. Stdlib only. Constants are tuned on devi
 import json
 import math
 import os
+import random
 
 TILT_FULL_DEG = 60.0     # tilt >= this -> full brightness
 TILT_ZERO_DEG = 20.0     # tilt <= this -> off
@@ -13,9 +14,14 @@ HOLD_S = 2.0
 FADE_OUT_S = 1.0
 PULSE_PERIOD_S = 1.5
 
-WIFI_COLOR = (255, 255, 255)
-BT_COLOR = (47, 140, 255)
+WIFI_COLOR = (0, 255, 0)
+BT_COLOR = (0, 0, 255)
+DISCONNECTED_COLOR = (40, 0, 0)  # radio on but not connected: weak red. Tune on device.
 BATTERY_COLOR = (255, 255, 255)
+SPARKLE_S = 1.5          # shuffle button: stars flash across all 6 LEDs
+SPARKLE_STAR_S = 0.3     # one star: instant flash, quick fade
+SPARKLE_STARS = 18       # 3 per LED
+SPARKLE_COLOR = (40, 40, 40)  # faint, like DISCONNECTED_COLOR
 MODE_COLORS = {"volume": (255, 204, 0), "skip": (10, 132, 255)}
 
 UP_VECTOR = (0.016, -0.999, 0.038)  # "LEDs up" = QMI8658A -Y, measured on Board 2 (14.12.2026)
@@ -66,7 +72,7 @@ def wireless_status(enabled, connected, connecting):
         return "off"
     if connected:
         return "connected"
-    return "connecting" if connecting else "off"
+    return "connecting" if connecting else "disconnected"
 
 
 class TiltGate:
@@ -106,8 +112,22 @@ def status_frame(*, battery_pct, wifi, bt, wifi_cue, bt_cue, tilt, mode_cue, now
     for idx, state, cue, color in ((4, wifi, wifi_cue, WIFI_COLOR), (5, bt, bt_cue, BT_COLOR)):
         if state != "off":
             level = max(cue, tilt) * (pulse_level(now) if state == "connecting" else 1.0)
-            frame[idx] = _scale(color, level)
+            frame[idx] = _scale(DISCONNECTED_COLOR if state == "disconnected" else color, level)
     return frame
+
+
+def sparkle_frame(elapsed, seed):
+    """Twinkling stars for SPARKLE_S seconds, then None. The seed (the cue's ts) makes
+    every press a new pattern that stays the same across that animation's frames."""
+    if not 0 <= elapsed < SPARKLE_S:
+        return None
+    rng = random.Random(seed)
+    levels = [0.0] * 6
+    for i in range(SPARKLE_STARS):
+        t = elapsed - rng.uniform(0, SPARKLE_S - SPARKLE_STAR_S)
+        if 0 <= t < SPARKLE_STAR_S:
+            levels[i % 6] = max(levels[i % 6], (1 - t / SPARKLE_STAR_S) ** 2)
+    return tuple(_scale(SPARKLE_COLOR, lv) for lv in levels)
 
 
 def write_status(status, path=STATUS_PATH):

@@ -43,9 +43,78 @@ def test_play_track_and_back_resets_now_playing():
     assert s.screen == ui_state.SCREEN_PLAYING
     assert s.now_playing is not None
     assert s.last_played == (0, 0)
-    s.back()
+    s.settings.set("connectivity", "background_playback", False)
+    s.stop()
     assert s.screen == ui_state.SCREEN_HOME
-    assert s.now_playing is None, "Stop/back from Now-Playing should clear playback"
+    assert s.now_playing is None, "without background playback, leaving the player stops the music"
+
+
+def test_background_playback_first_stop_leaves_second_stops():
+    s = _playing_state()
+    np = s.now_playing
+    s.stop()
+    assert s.screen == ui_state.SCREEN_HOME and s.now_playing is np and np.playing
+    s.home_sel = 1  # the "resume" tile goes back to the same running track, not a fresh start
+    s.home_open()
+    assert s.screen == ui_state.SCREEN_PLAYING and s.now_playing is np
+    s.stop()
+    s.screen = ui_state.SCREEN_LIBRARY
+    assert s.stop() and s.now_playing is np, "in other menus Stop is still just 'back'"
+    assert s.screen == ui_state.SCREEN_HOME
+    assert s.stop() and s.now_playing is None
+    assert s.stop() is False, "nothing left to stop"
+
+
+def test_play_pause_works_outside_the_player():
+    s = _playing_state()
+    np = s.now_playing
+    s.screen = ui_state.SCREEN_SETTINGS_ROOT
+    assert s.play_pause() and not np.playing
+    s.screen = ui_state.SCREEN_HOME
+    s.bt_connected = True
+    assert s.play_pause() and np.playing and not s.qc_active
+    s.bt_connected = False  # Home without headphones: hold = Quick Connect, short press = pause
+    assert s.play_pause() and s.qc_active and np.playing
+    s.quick_connect_release()
+    assert not s.qc_active and not np.playing
+    s.now_playing = None
+    s.screen = ui_state.SCREEN_LIBRARY
+    assert not s.play_pause()
+
+
+def test_reload_library_keeps_background_track():
+    real = ui_state.LIBRARY, ui_state.LIBRARY_COVERS, ui_state.LIBRARY_FILES
+    demo = ui_state._DEMO_LIBRARY  # fixed data - on the Pi LIBRARY is whatever was synced
+    old = (demo, [{"cover": None, "tracks": [None] * len(t)} for _, t in demo], [[None] * len(t) for _, t in demo])
+    ui_state.LIBRARY, ui_state.LIBRARY_COVERS, ui_state.LIBRARY_FILES = old
+    orig = ui_state.reload_library
+
+    def fake(order):
+        def f():
+            ui_state.LIBRARY = [old[0][i] for i in order]
+            ui_state.LIBRARY_COVERS = [old[1][i] for i in order]
+            ui_state.LIBRARY_FILES = [old[2][i] for i in order]
+        return f
+    try:
+        s = _playing_state()
+        s.now_playing.skip(1)
+        s.note_now_playing()
+        title = s.now_playing.current()[0]
+        ui_state.reload_library = fake([2, 0])  # playlist moved from index 0 to 1
+        s.reload_library()
+        assert (s.now_playing.playlist_idx, s.now_playing.index) == (1, 1) == s.last_played
+        assert s.now_playing.current()[0] == title
+        s.now_playing.current_file(), s.home_items()
+        ui_state.LIBRARY, ui_state.LIBRARY_COVERS, ui_state.LIBRARY_FILES = old
+        s.now_playing.playlist_idx = 0
+        s.last_played = (0, 1)
+        ui_state.reload_library = fake([2])  # playlist gone
+        s.reload_library()
+        assert s.now_playing is None and s.last_played is None
+        s.home_items()
+    finally:
+        ui_state.reload_library = orig
+        ui_state.LIBRARY, ui_state.LIBRARY_COVERS, ui_state.LIBRARY_FILES = real
 
 
 def test_now_playing_tick_advances_and_skips():
@@ -283,6 +352,26 @@ def test_playlist_manage_delete_requires_confirmation():
     assert s.screen == ui_state.SCREEN_PLAYLIST_MANAGE_DETAIL, "must not navigate away without a second press"
 
 
+def test_account_unlink_requires_confirmation():
+    sy = ui_state.sync_youtube
+    orig = sy.is_account_linked, sy.unlink_account
+    calls = []
+    sy.is_account_linked, sy.unlink_account = (lambda: True), (lambda: calls.append(1))
+    try:
+        s = make_state()
+        s.settings.set("sync", "account_linked", True)
+        s.settings_category = "sync"
+        s._settings_action("account")
+        assert s.sync_confirm_unlink and not calls, "first press only arms"
+        s.settings_detail_move(1)
+        assert not s.sync_confirm_unlink, "moving away disarms"
+        s._settings_action("account")
+        s._settings_action("account")
+        assert calls == [1] and not s.settings.get("sync", "account_linked")
+    finally:
+        sy.is_account_linked, sy.unlink_account = orig
+
+
 def test_quick_connect_release_before_threshold_cancels():
     s = make_state()
     s.quick_connect_press()
@@ -452,27 +541,54 @@ def test_shake_shuffles_once_per_cooldown():
     skips = []
     s.now_playing.skip = lambda d, shuffle=False: skips.append(shuffle)
     for t in (10.0, 10.1, 10.2, 11.0):  # one shake spans several 0.1 s polls
-        s.apply_motion(face_down=False, shake=True, now=t)
+        s.apply_motion(down_off=90.0, shake=True, now=t)
     assert skips == [True]
-    s.apply_motion(face_down=False, shake=True, now=10.0 + ui_state.SHAKE_COOLDOWN_S)
+    s.apply_motion(down_off=90.0, shake=True, now=10.0 + ui_state.SHAKE_COOLDOWN_S)
     assert skips == [True, True]
 
 
 def test_face_down_pauses_and_turning_back_resumes():
     s = _playing_state()
-    assert s.apply_motion(face_down=True, shake=False, now=0.0)
+    assert s.apply_motion(down_off=2.0, shake=False, now=0.0)
     assert not s.now_playing.playing
-    s.apply_motion(face_down=True, shake=False, now=0.1)  # still down: stays paused
+    s.apply_motion(down_off=2.0, shake=False, now=0.1)  # still down: stays paused
     assert not s.now_playing.playing
-    assert s.apply_motion(face_down=False, shake=False, now=0.2)
+    assert s.apply_motion(down_off=90.0, shake=False, now=0.2)
     assert s.now_playing.playing
+
+
+def test_tilted_face_down_pauses_after_a_delay():
+    def pause_time(off):
+        s = _playing_state()
+        for i in range(60):
+            s.apply_motion(down_off=off, shake=False, now=100 + i * 0.1)
+            if not s.now_playing.playing:
+                return round(i * 0.1, 1)
+    assert pause_time(0.0) == pause_time(5.0) == 0.0, "within +-5 deg: at once"
+    assert pause_time(25.0) == 1.5, "halfway out: half the wait"
+    assert pause_time(45.0) == 3.0, "furthest out: 3 s at most"
+    assert pause_time(46.0) is None, "not face-down any more"
+
+
+def test_flip_wait_restarts_and_ignores_shaky_readings():
+    s = _playing_state()
+    s.apply_motion(down_off=45.0, shake=False, now=0.0)
+    s.apply_motion(down_off=90.0, shake=False, now=2.0)  # turned away: wait starts over
+    s.apply_motion(down_off=45.0, shake=False, now=2.5)
+    s.apply_motion(down_off=45.0, shake=False, now=5.4)
+    assert s.now_playing.playing
+    s.apply_motion(down_off=None, shake=False, now=5.45)  # moving: angle unknown, wait keeps running
+    s.apply_motion(down_off=45.0, shake=False, now=5.5)
+    assert not s.now_playing.playing
+    s.apply_motion(down_off=None, shake=False, now=5.6)
+    assert not s.now_playing.playing, "a bump must not resume"
 
 
 def test_turning_back_does_not_resume_a_manual_pause():
     s = _playing_state()
     s.now_playing.toggle()  # user paused by button
-    s.apply_motion(face_down=True, shake=False, now=0.0)
-    s.apply_motion(face_down=False, shake=False, now=0.1)
+    s.apply_motion(down_off=2.0, shake=False, now=0.0)
+    s.apply_motion(down_off=90.0, shake=False, now=0.1)
     assert not s.now_playing.playing
 
 
@@ -480,7 +596,7 @@ def test_motion_features_respect_settings():
     s = _playing_state()
     s.settings.set("motion", "flip_to_pause", False)
     s.settings.set("motion", "shake_to_shuffle", False)
-    assert not s.apply_motion(face_down=True, shake=True, now=0.0)
+    assert not s.apply_motion(down_off=2.0, shake=True, now=0.0)
     assert s.now_playing.playing
 
 

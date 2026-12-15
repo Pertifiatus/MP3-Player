@@ -1,6 +1,7 @@
 """Pure-logic tests for led_status - no hardware needed. Run: python test_led_status.py"""
 from led_status import (battery_levels, tilt_deg, tilt_level, cue_level, wireless_status, TiltGate,
-                        status_frame, read_status, write_status, DEFAULT_STATUS)
+                        status_frame, read_status, write_status, DEFAULT_STATUS,
+                        WIFI_COLOR, BT_COLOR, DISCONNECTED_COLOR, sparkle_frame, SPARKLE_S, SPARKLE_COLOR)
 
 
 def test_battery_levels():
@@ -32,7 +33,7 @@ def test_wireless_status():
     assert wireless_status(False, True, True) == "off"
     assert wireless_status(True, False, True) == "connecting"
     assert wireless_status(True, True, False) == "connected"
-    assert wireless_status(True, False, False) == "off"
+    assert wireless_status(True, False, False) == "disconnected"
 
 
 def test_tilt_gate_needs_1s_hold_then_follows_level_until_zero():
@@ -52,13 +53,13 @@ def test_status_frame_tilt_shows_battery_and_wireless():
     f = status_frame(battery_pct=60, wifi="connected", bt="off", wifi_cue=0.0, bt_cue=0.0,
                      tilt=1.0, mode_cue=None, now=0.0)
     assert f[:4] == [(255, 255, 255)] * 2 + [(102, 102, 102), (0, 0, 0)]  # white, 3rd LED 40 % full
-    assert f[4] == (255, 255, 255) and f[5] == (0, 0, 0)
+    assert f[4] == WIFI_COLOR and f[5] == (0, 0, 0)
 
 
 def test_status_frame_battery_hidden_without_tilt_but_wireless_cue_shows():
     f = status_frame(battery_pct=100, wifi="off", bt="connected", wifi_cue=0.0, bt_cue=1.0,
                      tilt=0.0, mode_cue=None, now=0.0)
-    assert f[:5] == [(0, 0, 0)] * 5 and f[5] == (47, 140, 255)
+    assert f[:5] == [(0, 0, 0)] * 5 and f[5] == BT_COLOR
 
 
 def test_status_frame_mode_cue_overrides_battery_leds():
@@ -71,6 +72,25 @@ def test_status_frame_unknown_mode_cue_ignored():
     f = status_frame(battery_pct=100, wifi="off", bt="off", wifi_cue=0.0, bt_cue=0.0,
                      tilt=1.0, mode_cue=("bogus", 1.0), now=0.0)
     assert f[:4] == [(255, 255, 255)] * 4
+
+
+def test_status_frame_disconnected_is_weak_red():
+    f = status_frame(battery_pct=0, wifi="disconnected", bt="disconnected", wifi_cue=0.0, bt_cue=0.0,
+                     tilt=1.0, mode_cue=None, now=0.0)
+    assert f[4] == f[5] == DISCONNECTED_COLOR
+    f = status_frame(battery_pct=0, wifi="disconnected", bt="off", wifi_cue=0.0, bt_cue=0.0,
+                     tilt=0.0, mode_cue=None, now=0.0)
+    assert f[4] == f[5] == (0, 0, 0)  # not tilted, no change: dark
+
+
+def test_sparkle_twinkles_every_led_then_ends():
+    frames = [sparkle_frame(i * 0.02, seed=1.5) for i in range(int(SPARKLE_S / 0.02))]
+    for led in range(6):
+        levels = [f[led][0] for f in frames]
+        assert max(levels) > 0.6 * SPARKLE_COLOR[0] and min(levels) == 0, "each star flashes and goes dark again"
+    assert len(set(frames)) > 20, "LEDs must not flash in lockstep"
+    assert frames[10] == sparkle_frame(0.2, seed=1.5), "same press -> same pattern every loop tick"
+    assert sparkle_frame(SPARKLE_S, seed=1.5) is None and sparkle_frame(-0.1, seed=1.5) is None
 
 
 def test_read_status_survives_missing_and_garbage():

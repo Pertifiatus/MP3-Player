@@ -18,7 +18,7 @@ import sync_youtube
 from buttonbox import ButtonBox, ThreadedPoller
 from power_button import PowerButton, LowBatteryMonitor, IdleShutdownTimer, trigger_shutdown
 from settings import Settings
-from qmi8658 import QMI8658, orientation, magnitude, SHAKE_THRESHOLD_G
+from qmi8658 import QMI8658, magnitude, SHAKE_THRESHOLD_G, FLIP_STILL_G
 from max17048 import MAX17048
 from rt9466 import RT9466
 import charge_control
@@ -46,6 +46,8 @@ LOW_BATTERY_POLL_INTERVAL = 5  # at/under LOW_BATTERY_POLL_PCT the cell can sag 
 LOW_BATTERY_POLL_PCT = 10
 ETA_CALC_INTERVAL = 60  # remaining-runtime estimate: recompute/smooth at most once a minute
 ETA_SMOOTHING = 0.3  # EMA weight for the newest sample - low so the estimate doesn't jump around
+AUTO_SYNC_COOLDOWN_S = 3 * 3600  # "Auto-Sync bei Ladegeraet": the 80% limit toggles charging on/off by
+                                 # itself - without a cooldown every re-enable would start another sync
 STATUS_POLL_INTERVAL = 10  # WLAN/BT "connected" check - cheap nmcli/bluetoothctl queries, no scan involved
 WIFI_AUTO_OFF_S = 180  # turn WiFi radio off after this long without a button/encoder event
 
@@ -162,6 +164,10 @@ class SyncWorker:
         self._thread.start()
 
     def _sync_loop(self):
+        # Reset here, not only in ui_state.start_sync_now(): the auto-sync on
+        # plugging in starts a sync without going through that screen.
+        self.state.sync_progress = (0, 1, "")
+        self.state.sync_error = None
         try:
             excluded = self.state.settings.get("sync", "excluded_playlists")
             failed, total = sync_youtube.sync_library(self.state.sync_progress_callback, excluded=excluded)
@@ -173,8 +179,11 @@ class SyncWorker:
             self.state.sync_error = str(e)
         finally:
             # library.json is written per track, so even an aborted sync has
-            # something new to show.
-            ui_state.reload_library()
+            # something new to show. Reloaded by the main loop, not here: background
+            # music and the renderer index LIBRARY.
+            self.state.library_stale = True
+            # an expired login unlinks the token mid-sync - keep the "Konto" row honest
+            self.state.settings.set("sync", "account_linked", sync_youtube.is_account_linked())
 
 
 class BTWorker:
@@ -374,7 +383,7 @@ class PlaybackSync:
             np.tick(shuffle=state.shuffle)  # demo/no-file track - keep the old simulated behavior
             return
 
-        track_key = (np.playlist_idx, np.index)
+        track_key = file_path  # not the indices: a sync may renumber playlists mid-song
         if track_key not in (self._track_key, self._pending_key):
             print(f"[playback] sync(): new track_key={track_key}, spawning load thread "
                   f"(prev track_key={self._track_key}, pending={self._pending_key})", flush=True)
@@ -534,24 +543,7 @@ def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, kno
         return True
 
     if name == "stop":
-        if screen in (ui_state.SCREEN_LIBRARY, ui_state.SCREEN_PLAYLIST, ui_state.SCREEN_PLAYING,
-                      ui_state.SCREEN_SETTINGS_ROOT, ui_state.SCREEN_SETTINGS_DETAIL,
-                      ui_state.SCREEN_SYNC_LOGIN, ui_state.SCREEN_SYNC_PROGRESS,
-                      ui_state.SCREEN_BT_MENU, ui_state.SCREEN_BT_DEVICE, ui_state.SCREEN_BT_PAIRING,
-                      ui_state.SCREEN_WIFI_MENU, ui_state.SCREEN_WIFI_DEVICE, ui_state.SCREEN_WIFI_SCAN,
-                      ui_state.SCREEN_WIFI_PASSWORD, ui_state.SCREEN_PLAYLIST_MANAGE,
-                      ui_state.SCREEN_PLAYLIST_MANAGE_DETAIL):
-            state.back()
-            return True
-        return False
-
-    if name == "play_pause" and screen == ui_state.SCREEN_PLAYING and state.now_playing:
-        state.now_playing.toggle()
-        return True
-
-    if name == "play_pause" and screen == ui_state.SCREEN_HOME:
-        state.quick_connect_press()
-        return True
+        return state.stop()
 
     if name == "play_pause" and screen == ui_state.SCREEN_WIFI_PASSWORD:
         result = state.wifi_password_submit()
@@ -559,20 +551,24 @@ def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, kno
             wifi_worker.start_connect(*result)
         return True
 
-    if name == "shuffle" and screen == ui_state.SCREEN_PLAYING:
-        state.shuffle = not state.shuffle
-        return True
+    if name == "play_pause":
+        return state.play_pause()
 
     if name == "shuffle" and screen == ui_state.SCREEN_WIFI_PASSWORD:
         state.wifi_password_backspace()
         return True
 
+    if name == "shuffle":
+        state.shuffle = not state.shuffle
+        state.led_mode_cue = {"mode": "shuffle", "ts": time.time()}  # sparkle, see led_status.sparkle_frame
+        return True
+
     return False
 
 
-# orientation() of the IMU when the front display faces the table - measured on
-# Board 2 (14.12.2026): face-down reads (0.05, 0.07, -0.97) g.
-FACE_DOWN_ORIENTATION = "z-"
+# Accel reading when lying flat on the front display, measured on Board 2 (14.12.2026).
+# The reference for flip-to-pause: plain -Z would be 5 deg off, the whole instant range.
+FACE_DOWN_VECTOR = (0.05, 0.07, -0.97)
 
 
 def apply_motion_features(state):
@@ -584,8 +580,10 @@ def apply_motion_features(state):
         # transient I2C glitch - used to crash the whole app (and any running sync)
         print(f"imu: I2C-Lesefehler, ignoriert: {e}", flush=True)
         return False
-    return state.apply_motion(face_down=orientation(accel) == FACE_DOWN_ORIENTATION,
-                              shake=magnitude(accel) > SHAKE_THRESHOLD_G,
+    g = magnitude(accel)
+    still = abs(g - 1.0) < FLIP_STILL_G  # otherwise it measures the movement, not the angle
+    return state.apply_motion(down_off=90.0 - led_status.tilt_deg(accel, FACE_DOWN_VECTOR) if still else None,
+                              shake=g > SHAKE_THRESHOLD_G,
                               now=time.monotonic())
 
 
@@ -602,28 +600,21 @@ def main():
     status_worker = StatusWorker(state)
     playback = PlaybackSync(player.AudioPlayer())
     screen_off = False
-    led_enabled_before_off = None
 
-    def sleep_screen(disable_leds=False):
-        # auto-sleep darkens the backlight; status LEDs follow via "screen_on".
-        # only the power-button short press ("LED aus") also disables button LEDs
-        nonlocal screen_off, led_enabled_before_off
+    def sleep_screen():
+        # Status LEDs follow via "screen_on". Never write led.enabled here: a
+        # power-off while the screen slept used to leave it saved as False.
+        nonlocal screen_off
         if screen_off:
             return
         screen_off = True
-        if disable_leds:
-            led_enabled_before_off = settings.get("led", "enabled")
-            settings.set("led", "enabled", False)
         backlight.value = False
 
     def wake_screen():
-        nonlocal screen_off, led_enabled_before_off
+        nonlocal screen_off
         if not screen_off:
             return
         screen_off = False
-        if led_enabled_before_off is not None:
-            settings.set("led", "enabled", led_enabled_before_off)
-            led_enabled_before_off = None
         backlight.value = True
 
     try:
@@ -650,6 +641,7 @@ def main():
     last_battery_poll = time.monotonic() - BATTERY_POLL_INTERVAL  # fire on the first iteration, not after a full interval
     low_battery = LowBatteryMonitor()
     last_eta_calc = time.monotonic() - ETA_CALC_INTERVAL
+    last_auto_sync = time.monotonic() - AUTO_SYNC_COOLDOWN_S
     eta_prev_soc = None
     eta_prev_time = None
     eta_smoothed_rate = None  # %/minute, None until at least one sample pair exists
@@ -668,6 +660,7 @@ def main():
     knob_rotated_while_held = False
     last_led_status = None
     led_write_failed = False
+    last_track = None
 
     while True:
         loop_start = time.monotonic()
@@ -738,7 +731,7 @@ def main():
             if screen_off:
                 wake_screen()
             else:
-                sleep_screen(disable_leds=True)
+                sleep_screen()
             dirty = True
         poll_ms = (time.monotonic() - poll_start) * 1000
 
@@ -773,11 +766,20 @@ def main():
             settings.set("connectivity", "wifi", False)
             threading.Thread(target=connectivity.wifi_set_enabled, args=(False,), daemon=True).start()
 
+        if state.library_stale:
+            state.library_stale = False
+            state.reload_library()
+            dirty = True
+
         # Not gated on screen==SCREEN_PLAYING: sync() also has to run right after
         # the user backs out (now_playing goes None) so it notices and stops the
         # real mpv player - otherwise audio keeps playing in the background with
         # the UI back on Home, since nothing else would ever call player.stop().
         playback.sync(state)
+        track_now = state.now_playing and (state.now_playing.current(), state.now_playing.playing)
+        if track_now != last_track:  # e.g. next song while Home shows "Läuft gerade"
+            last_track = track_now
+            dirty = True
         if state.screen == ui_state.SCREEN_PLAYING and state.now_playing:
             if now - last_playing_redraw >= PLAYING_REDRAW_INTERVAL:
                 last_playing_redraw = now
@@ -811,6 +813,17 @@ def main():
                 sink.push(ui_render.render_shutdown(state))
                 trigger_shutdown()
                 return
+
+            if (new_charging and not state.charging
+                    and settings.get("sync", "auto_sync_on_charge")
+                    and sync_youtube.is_account_linked()
+                    and now - last_auto_sync >= AUTO_SYNC_COOLDOWN_S):
+                # Just plugged in - sync in the background, no screen change.
+                # A sync already running (manual) makes start_sync() a no-op;
+                # the idle-shutdown timer treats the running worker as busy.
+                last_auto_sync = now
+                print("Auto-Sync: Ladegeraet angesteckt", flush=True)
+                worker.start_sync()
 
             if new_charging != state.charging and not new_charging:
                 # Just unplugged - drop the smoothed drain rate rather than let the

@@ -23,6 +23,7 @@ DEFAULTS = {
         "wifi": True,
         "bluetooth": True,
         "audio_output": "bluetooth",  # bluetooth / jack
+        "background_playback": True,  # True = Stop in the player only leaves it, music keeps going
         "volume": 70,  # 0-100, encoder volume-mode on the Playing screen
         "last_bt_device": None,  # mac of the last device we successfully connected/paired to - see Home's Quick Connect hold gesture
     },
@@ -35,6 +36,9 @@ DEFAULTS = {
         "tilt_leds": True,  # led_service: hold "LEDs up" 1 s -> status LEDs fade in
         "shake_to_shuffle": True,
         "flip_to_pause": True,
+    },
+    "about": {
+        "charge_limit": False,  # charge_control.py: True = stop at ~80% (LIMIT_VOLTAGE_V) instead of 100%
     },
     "playback": {
         "last_played": None,  # [playlist_idx, track_idx] or None - see ui_state.UIState._load_last_played()

@@ -60,10 +60,13 @@ class RT9466:
         (no real NTC), so leaving JEITA on risks the chip reading that fixed divider as an
         out-of-range temperature and silently refusing to charge.
         """
-        self._rmw(REG_CHG_CTRL4, 0xFE, _voreg_code(charge_voltage_v) << 1)
+        self.set_charge_voltage(charge_voltage_v)
         self.set_charge_current(charge_current_ma)
         self._rmw(REG_CHG_CTRL2, 0b00000011, 0b00000011)  # CHG_EN + CFO_EN
         self._rmw(REG_CHG_CTRL16, 0b00010000, 0b00000000)  # JEITA_EN = 0
+
+    def set_charge_voltage(self, charge_voltage_v):
+        self._rmw(REG_CHG_CTRL4, 0xFE, _voreg_code(charge_voltage_v) << 1)
 
     def set_charge_current(self, charge_current_ma):
         self._rmw(REG_CHG_CTRL7, 0xFC, _ichg_code(charge_current_ma / 1000.0) << 2)
@@ -87,6 +90,7 @@ def demo():
     configure the charger at a conservative default and print status/fault."""
     assert _voreg_code(4.2) == 0b0011110
     assert _voreg_code(3.9) == 0
+    assert _voreg_code(4.05) == 0b0001111
     assert _voreg_code(4.71) == 0b1010001
     assert _ichg_code(2.0) == 0b010011
     assert _ichg_code(0.1) == 0
