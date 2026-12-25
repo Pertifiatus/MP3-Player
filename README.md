@@ -34,7 +34,7 @@ Python on Raspberry Pi OS, running as systemd services:
 | `connectivity.py` | WiFi / Bluetooth connections |
 | `ui_state.py`, `ui_render.py` | UI state machine and rendering |
 | `ui_views.py`, `ui_common.py` | Screen content as plain data, shared drawing helpers |
-| `themes/` | 8 switchable designs (Einstellungen → Anzeige → Design): Klassik, Cybercore, Y2K, Glas, Neumorph, Bento, Pixelhaus, Cyberpunk |
+| `themes/` | 3 switchable designs (Einstellungen → Anzeige → Design): Klassik, Bento, Pixelhaus |
 | `preview_themes.py` | Preview sheet per design (`previews/`), `--bench` render timings |
 | `fonts/`, `assets/` | Bundled OFL fonts, Pixelhaus house image |
 | `buttonbox.py`, `qmi8658.py`, `es8388.py`, `max17048.py`, `rt9466.py` | Hardware drivers |

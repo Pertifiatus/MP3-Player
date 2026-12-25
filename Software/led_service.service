@@ -13,6 +13,8 @@ Environment=PYTHONUNBUFFERED=1
 # user's ~/.local, so it needs pointing there explicitly.
 Environment=PYTHONPATH=/home/pkenner/.local/lib/python3.13/site-packages
 ExecStart=/usr/bin/python3 led_service.py
+# Hold the data line low: a floating DIN is read as "all white" during shutdown.
+ExecStopPost=/usr/bin/pinctrl set 12 op dl
 Restart=on-failure
 RestartSec=2
 

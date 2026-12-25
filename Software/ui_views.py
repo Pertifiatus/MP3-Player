@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import ClassVar, Optional
 
+import podcasts
 import sync_youtube
 import ui_state
 
@@ -82,6 +83,16 @@ class PlayingView:
     duration: float
     playing: bool
     shuffle: bool
+
+
+@dataclass
+class QrView:
+    """Drawn by ui_render itself, the same in every design: a QR code has to be
+    plain black on white to scan."""
+    KIND: ClassVar[str] = "qr"
+    screen: str
+    title: str
+    url: str
 
 
 @dataclass
@@ -172,13 +183,28 @@ def _library(state):
     return ListView(ui_state.SCREEN_LIBRARY, "Bibliothek", items, state.library_sel)
 
 
+def _episode_sub(path, dur):
+    """An episode's artist would just repeat the podcast's name above the list."""
+    what, left = podcasts.episode_state(path, dur)
+    if what == "heard":
+        return "Gehört"
+    return f"Noch {max(1, round(left / 60))} min" if what == "started" else f"{max(1, round(dur / 60))} min"
+
+
 def _playlist(state):
     idx = state.current_playlist_idx
     name, tracks = ui_state.LIBRARY[idx]
     color = playlist_color(idx)
     covers = ui_state.LIBRARY_COVERS[idx]["tracks"]
+    files = ui_state.LIBRARY_FILES[idx]
     items = [Item(title, f"{artist} · {fmt_time(dur)}", kind="track", cover=(covers[t], f"tr-{name}-{title}", color))
              for t, (title, artist, dur) in enumerate(tracks)]
+    for item, path, (_, _, dur) in zip(items, files, tracks):
+        if podcasts.is_episode(path):
+            item.sub = _episode_sub(path, dur)
+            if item.sub == "Gehört":
+                item.label = "✓ " + item.label
+                item.tone = "muted"
     return ListView(ui_state.SCREEN_PLAYLIST, name, items, state.playlist_sel)
 
 
@@ -195,6 +221,15 @@ def _playing(state):
 def _settings_root(state):
     items = [Item(c["label"], "", c["icon"], kind=c["key"]) for c in ui_state.SETTINGS_CATEGORIES]
     return ListView(ui_state.SCREEN_SETTINGS_ROOT, "Einstellungen", items, state.settings_root_sel)
+
+
+def _sync_position(state):
+    current, total, _ = state.sync_progress or (0, 1, "")
+    if total <= 1:
+        return "Startet..."  # fetching the list of playlists, no total known yet
+    if state.sync_stage == "podcasts":
+        return f"Podcast {current + 1}/{total - 1}"  # podcasts.sync() counts one step extra
+    return f"{current}/{total}"
 
 
 def _setting_row(cat, item, state):
@@ -223,6 +258,8 @@ def _setting_row(cat, item, state):
         if linked and state.sync_confirm_unlink:
             return SettingRow("Entkoppeln?", kind, "Nochmal druecken")
         return SettingRow(label, kind, "Verknuepft" if linked else "Verbinden →", on=linked)
+    if key == "sync_now" and state.sync_running:
+        return SettingRow("Sync läuft", kind, _sync_position(state), on=True)
     if key in ("bluetooth_menu", "wifi_menu"):
         on = bool(state.settings.get("connectivity", "bluetooth" if key == "bluetooth_menu" else "wifi"))
         return SettingRow(label, kind, "An" if on else "Aus", on=on)
@@ -250,8 +287,22 @@ def _sync_progress(state):
     t = "Synchronisiere"
     if state.sync_error:
         return MessageView(ui_state.SCREEN_SYNC_PROGRESS, t, "error", "Fehler:", detail=state.sync_error)
+    if state.sync_done() and state.sync_unavailable:
+        # Not an error: everything YouTube still serves is on the device.
+        n = state.sync_unavailable
+        return MessageView(ui_state.SCREEN_SYNC_PROGRESS, t, "success", "Fertig!",
+                           detail=f"{n} {'Lied' if n == 1 else 'Lieder'} nicht verfügbar")
     current, total, track = state.sync_progress
     return ProgressView(ui_state.SCREEN_SYNC_PROGRESS, t, current, total, track, bool(state.sync_done()))
+
+
+def _podcast_add(state):
+    scr, t = ui_state.SCREEN_PODCAST_ADD, "Podcasts"
+    if state.podcast_error:
+        return MessageView(scr, t, "error", "Fehler:", detail=state.podcast_error)
+    if not state.podcast_url:
+        return MessageView(scr, t, "busy", "Bitte warten...")
+    return QrView(scr, state.podcast_note or "Mit Handy scannen", state.podcast_url)
 
 
 def _on_tone(on):
@@ -373,6 +424,7 @@ _BUILDERS = {
     ui_state.SCREEN_SETTINGS_DETAIL: _settings_detail,
     ui_state.SCREEN_SYNC_LOGIN: _sync_login,
     ui_state.SCREEN_SYNC_PROGRESS: _sync_progress,
+    ui_state.SCREEN_PODCAST_ADD: _podcast_add,
     ui_state.SCREEN_BT_PAIRING: _bt_pairing,
     ui_state.SCREEN_BT_MENU: _bt_menu,
     ui_state.SCREEN_BT_DEVICE: _bt_device,
@@ -412,6 +464,19 @@ def mode_icon(state):
     if not 0 <= t < MODE_ICON_HOLD_S + MODE_ICON_FADE_S:
         return None
     return cue["mode"], min(1.0, 1.0 - (t - MODE_ICON_HOLD_S) / MODE_ICON_FADE_S)
+
+
+NOTICE_HOLD_S = 3.0
+
+
+def notice(state):
+    """(text, opacity 0..1) while a short message is showing, else None."""
+    if not state.notice:
+        return None
+    t = time.time() - state.notice["ts"]
+    if not 0 <= t < NOTICE_HOLD_S + MODE_ICON_FADE_S:
+        return None
+    return state.notice["text"], min(1.0, 1.0 - (t - NOTICE_HOLD_S) / MODE_ICON_FADE_S)
 
 
 def quick_connect(state):

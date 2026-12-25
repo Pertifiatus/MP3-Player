@@ -7,6 +7,7 @@ import os
 import tempfile
 
 from settings import Settings
+import ui_render
 import ui_state
 import ui_views
 
@@ -128,6 +129,40 @@ def test_sync_views():
     s.sync_progress_callback(3, 10, "Song")
     v = ui_views.build(s)
     assert (v.KIND, v.current, v.total, v.track, v.done) == ("progress", 3, 10, "Song", False)
+    s.sync_progress_callback(10, 10, "")
+    s.sync_unavailable = 24
+    v = ui_views.build(s)
+    assert (v.mood, v.detail) == ("success", "24 Lieder nicht verfügbar"), "dead songs are no sync error"
+    s.sync_error = "YouTube blockt"
+    assert ui_views.build(s).mood == "error"
+
+
+def test_sync_row_shows_progress_while_running():
+    s = make_state()
+    s.screen, s.settings_category = ui_state.SCREEN_SETTINGS_DETAIL, "sync"
+
+    def row():
+        return next((r.label, r.value) for r in ui_views.build(s).rows if "ync" in r.label)
+    assert row() == ("Jetzt synchronisieren", "→")
+    s.sync_running, s.sync_stage = True, "podcasts"
+    s.sync_progress_callback(1, 3, "Edeltalk")  # second of two, see podcasts.sync()
+    assert row() == ("Sync läuft", "Podcast 2/2")
+    s.sync_stage = "music"
+    s.sync_progress_callback(0, 1, "Lese Playlist 1/12")
+    assert row() == ("Sync läuft", "Startet...")
+    s.sync_progress_callback(120, 375, "x")
+    assert row() == ("Sync läuft", "120/375")
+    s.start_sync_now()  # opening the progress screen must not reset a running sync
+    assert (s.sync_progress[0], ui_views.build(s).KIND) == (120, "progress")
+
+
+def test_notice_shows_then_ends():
+    s = make_state()
+    assert ui_views.notice(s) is None
+    s.show_notice("Sync gestartet")
+    assert ui_views.notice(s)[0] == "Sync gestartet" and ui_render.animating(s)
+    s.notice["ts"] -= 10
+    assert ui_views.notice(s) is None and not ui_render.animating(s)
 
 
 def test_playlist_manage_detail_marks_confirmed_delete_as_danger():

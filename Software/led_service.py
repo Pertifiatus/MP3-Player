@@ -8,16 +8,19 @@ needs PWM+DMA hardware access, which needs root:
 LEDs 0-5 are status LEDs (battery x4, WiFi, Bluetooth), rendered by
 led_status.status_frame(): dark by default, shown by tilting the device (IMU
 gesture), plus short fades on WiFi/BT changes and on the knob-mode cue, and a
-sparkle on the shuffle button (mode_cue "shuffle").
+sparkle on the shuffle button (mode_cue "shuffle"). On SIGTERM (= shutdown) a short
+sunset (glow shrinking into the middle), unless the LEDs are off, then all LEDs black.
 main.py publishes wifi/bt/mode_cue via /dev/shm (led_status.read_status).
 LEDs 6-8 (BUTTON_LEDS) stay permanently off: the controller is never taken out of
 its default MODE_OFF, so refresh() writes them black (user request, 15.12.2026).
 Brightness (1-5, re-read every SETTINGS_INTERVAL_S) scales the status LEDs.
 """
+import signal
+import subprocess
 import time
 
 from led_control import LEDController
-from led_status import read_status, status_frame, tilt_deg, tilt_level, cue_level, sparkle_frame, TiltGate
+from led_status import read_status, status_frame, tilt_deg, tilt_level, cue_level, sparkle_frame, shutdown_frame, TiltGate
 from max17048 import MAX17048
 from settings import Settings
 
@@ -46,7 +49,17 @@ def _open_imu():
         return None
 
 
+def play_shutdown(leds):
+    start = time.monotonic()
+    while (frame := shutdown_frame(time.monotonic() - start)) is not None:
+        leds.set_status([leds._apply_brightness(c) for c in frame])
+        leds.refresh()
+        time.sleep(LOOP_S)
+
+
 def main():
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
     leds = LEDController()
     imu = _open_imu()
     gate = TiltGate()
@@ -62,7 +75,7 @@ def main():
     last_ts = cue.get("ts") if isinstance(cue, dict) else None  # pre-existing cue never plays
     mode_start = None
 
-    while True:
+    while not stop:
         t0 = time.monotonic()
         now = t0
 
@@ -110,7 +123,7 @@ def main():
                 battery_pct=battery_pct, wifi=status["wifi"], bt=status["bt"],
                 wifi_cue=cue_level(now - cue_start["wifi"]) if cue_start["wifi"] is not None else 0.0,
                 bt_cue=cue_level(now - cue_start["bt"]) if cue_start["bt"] is not None else 0.0,
-                tilt=tilt, mode_cue=mode_cue, now=now)
+                tilt=tilt, mode_cue=mode_cue, now=now, charging=status["charging"])
             if mode_cue and mode_cue[0] == "shuffle":  # replaces the frame: stars need dark around them
                 frame = sparkle_frame(now - mode_start, seed=str(last_ts)) or frame
             frame = [leds._apply_brightness(c) for c in frame]  # scale once, here
@@ -118,6 +131,15 @@ def main():
         leds.refresh()
 
         time.sleep(max(0.0, LOOP_S - (time.monotonic() - t0)))
+
+    if led["enabled"]:  # also with the display asleep: it confirms the power-off
+        play_shutdown(leds)
+    leds.off()
+    # Park the data pin BEFORE exiting: when the process releases it in PWM mode, the
+    # kernel turns it into a floating input and the LEDs latch noise (blue/pink, seen
+    # 25.12.2026). An output keeps its level (persist_gpio_outputs). The unit's
+    # ExecStopPost comes too late for that, it only covers crashes.
+    subprocess.run(["pinctrl", "set", "12", "op", "pd", "dl"], check=False)
 
 
 if __name__ == "__main__":

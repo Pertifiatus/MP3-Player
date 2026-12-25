@@ -3,10 +3,15 @@ Software/youtube_credentials.json
 Software/youtube_token.json
 Software/youtube_cookies.txt
 Software/settings.json
+Software/battery_drain.json
+Software/battery_log.csv*
 
 # Synced audio library - large binary/copyrighted content, not source
 Software/music/
 Software/library.json
+Software/podcasts/
+Software/podcasts.json
+Software/podcast_positions.json
 
 # Python build artifacts
 __pycache__/

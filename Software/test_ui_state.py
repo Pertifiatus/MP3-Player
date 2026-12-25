@@ -82,6 +82,48 @@ def test_play_pause_works_outside_the_player():
     assert not s.play_pause()
 
 
+def test_headset_actions():
+    s = _playing_state()
+    np = s.now_playing
+    s.screen = ui_state.SCREEN_HOME
+    s.bt_connected = False  # must not trigger the Quick Connect hold
+    start = np.index
+    s.headset_action("pause")
+    assert not np.playing
+    s.headset_action("pause")  # AirPod taken out while already paused
+    assert not np.playing and not s.qc_active
+    s.headset_action("play")
+    assert np.playing
+    s.headset_action("play")  # headset out of sync: still toggles
+    assert not np.playing
+    s.headset_action("next")
+    assert np.index == (start + 1) % len(np.tracks)
+    s.headset_action("previous")
+    assert np.index == start and s.screen == ui_state.SCREEN_HOME
+    assert s.headset_action("forward") and np.position > 0
+    s.now_playing = None
+    assert not s.headset_action("play") and s.now_playing is None
+
+
+def test_headset_ears_pause_and_resume():
+    s = _playing_state()
+    np = s.now_playing
+    for ears, playing in ((None, True), (2, True), (1, False), (0, False), (1, False), (2, True)):
+        s.headset_ears(ears)
+        assert np.playing is playing, ears
+    s.headset_ears(1)
+    s.headset_action("play")  # continue with one bud...
+    s.headset_ears(1)
+    s.headset_action("pause")
+    s.headset_ears(2)  # ...a pause by hand is not undone
+    assert not np.playing
+    s.headset_action("play")
+    s.headset_ears(1)
+    s.headset_ears(None)  # back in the case, reconnected later: stays paused
+    s.headset_ears(2)
+    assert not np.playing
+
+
 def test_reload_library_keeps_background_track():
     real = ui_state.LIBRARY, ui_state.LIBRARY_COVERS, ui_state.LIBRARY_FILES
     demo = ui_state._DEMO_LIBRARY  # fixed data - on the Pi LIBRARY is whatever was synced

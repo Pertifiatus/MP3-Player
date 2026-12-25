@@ -5,6 +5,7 @@ import random
 import time
 
 import connectivity
+import podcasts
 import sync_youtube
 
 # --- screens -----------------------------------------------------------------
@@ -16,6 +17,7 @@ SCREEN_SETTINGS_ROOT = "settings_root"
 SCREEN_SETTINGS_DETAIL = "settings_detail"
 SCREEN_SYNC_LOGIN = "sync_login"
 SCREEN_SYNC_PROGRESS = "sync_progress"
+SCREEN_PODCAST_ADD = "podcast_add"
 SCREEN_BT_PAIRING = "bt_pairing"
 SCREEN_BT_MENU = "bt_menu"
 SCREEN_BT_DEVICE = "bt_device"
@@ -65,9 +67,12 @@ def _load_library():
     is [path_or_None, ...], one per track, pointing at the actual downloaded
     audio file for NowPlaying/player.py to play - None for the demo library
     (nothing downloaded, nothing to play) or any track a sync skipped."""
+    manifest = []
     if os.path.exists(sync_youtube.LIBRARY_MANIFEST_PATH):
         with open(sync_youtube.LIBRARY_MANIFEST_PATH) as f:
             manifest = json.load(f)
+    manifest = manifest + podcasts.load()  # same shape, listed after the playlists
+    if manifest:
         library = [(pl["name"], [(t["title"], t["artist"], t["duration"]) for t in pl["tracks"]])
                    for pl in manifest]
         covers = [{"cover": pl.get("cover"), "tracks": [t.get("cover") for t in pl["tracks"]]}
@@ -101,7 +106,7 @@ def reload_library():
 
 # Einstellungen → Anzeige → Design. Every value needs a module in themes.THEMES
 # (test_ui_render.test_every_design_choice_has_a_theme guards that).
-THEME_CHOICES = [("klassik", "Klassik"), ("cybercore", "Cybercore"), ("y2k", "Y2K"), ("glass", "Glas"), ("neumorph", "Neumorph"), ("bento", "Bento"), ("pixelhaus", "Pixelhaus"), ("cyberpunk", "Cyberpunk")]
+THEME_CHOICES = [("klassik", "Klassik"), ("bento", "Bento"), ("pixelhaus", "Pixelhaus")]
 
 SETTINGS_CATEGORIES = [
     {"key": "display", "label": "Anzeige", "icon": "A"},
@@ -143,6 +148,7 @@ SETTINGS_ITEMS = {
         {"key": "account", "label": "Konto", "type": "action"},
         {"key": "sync_now", "label": "Jetzt synchronisieren", "type": "action"},
         {"key": "auto_sync_on_charge", "label": "Auto-Sync bei Ladegeraet", "type": "toggle"},
+        {"key": "podcast_add", "label": "Podcasts verwalten", "type": "action"},
         {"key": "playlists", "label": "Playlists verwalten", "type": "action"},
         # "detail" is a placeholder - the actual value is computed live by
         # ui_render._value_repr() (free space changes constantly, unlike every
@@ -169,6 +175,7 @@ ENCODER_MODE_SKIP = "skip"
 ENCODER_MODE_VOLUME = "volume"
 
 SCRUB_STEP_S = 5.0
+SCRUB_STEP_LONG_S = 30.0  # tracks over 20 min (podcasts): 5 s steps would take forever
 SHAKE_COOLDOWN_S = 1.5  # one shake spans several IMU polls - shuffle only once
 # Flip to pause: at once within FLIP_INSTANT_DEG of lying flat on the display, else
 # after a wait growing to FLIP_MAX_DELAY_S at FLIP_MAX_DEG. Beyond that: not face-down.
@@ -215,10 +222,11 @@ class NowPlaying:
             self.index = (self.index + direction) % len(self.tracks)
         self.position = 0.0
 
-    def scrub(self, direction, step=SCRUB_STEP_S):
+    def scrub(self, direction):
         """Seek within the current track only - never wraps to the next/previous
         one, unlike skip()."""
         dur = self.current()[2]
+        step = SCRUB_STEP_LONG_S if dur > 20 * 60 else SCRUB_STEP_S
         self.position = max(0.0, min(dur, self.position + direction * step))
 
     def toggle_encoder_mode(self):
@@ -259,6 +267,8 @@ class UIState:
         self.last_shake = -1e9  # monotonic time of the last shake-shuffle (cooldown)
         self.led_mode_cue = None  # {"mode", "ts"}, published to the LED service by main.py
         self.wifi_connected = False  # set by main.py from connectivity.wifi_known_connections()
+        self.ears = None  # AirPods worn, see headset_ears()
+        self.ears_resume_at = None
         self.bt_connected = False  # set by main.py from connectivity.bluetooth_known_devices()
         self.status_polled = False  # True once StatusWorker finished its first poll (no LED status before that)
 
@@ -283,6 +293,14 @@ class UIState:
         self.sync_login_info = None  # dict from sync_youtube.start_device_flow()
         self.sync_login_error = None
         self.sync_progress = None  # (current, total, track_name)
+        self.podcast_url = None  # phone page while SCREEN_PODCAST_ADD is open, set by main.py
+        self.podcast_error = None
+        self.podcast_note = ""  # last thing done on that page ("X abonniert")
+        self.sync_requested = False  # new subscription: main loop starts a sync once possible
+        self.sync_running = False  # set by SyncWorker, also for syncs started without the progress screen
+        self.sync_stage = "music"  # "podcasts" | "music": what sync_progress is counting
+        self.notice = None  # {"text", "ts"}, short message over any screen - see show_notice()
+        self.sync_unavailable = 0  # songs YouTube no longer serves, set once a sync finished
         self.sync_error = None
 
         self.bt_known_devices = []  # [{"mac", "name", "connected"}, ...] from connectivity.bluetooth_known_devices()
@@ -554,6 +572,44 @@ class UIState:
             return True
         return False
 
+    def headset_ears(self, ears):
+        """Ear detection, call every loop with the number of buds worn (None =
+        unknown): taking one out pauses, putting it back resumes - but only a pause
+        this caused, and never across a disconnect."""
+        before, self.ears = self.ears, ears
+        np = self.now_playing
+        if np is None or ears is None or before is None:
+            self.ears_resume_at = None
+        elif ears < before and np.playing:
+            np.toggle()
+            self.ears_resume_at = before
+        elif np.playing:
+            self.ears_resume_at = None  # resumed by hand meanwhile
+        elif self.ears_resume_at is not None and ears >= self.ears_resume_at:
+            self.ears_resume_at = None
+            np.toggle()
+
+    def headset_action(self, action):
+        """Headphone button (see headset.py), same on every screen. Returns True
+        if the position moved and the real player has to seek."""
+        np = self.now_playing
+        if np is None:
+            return False
+        if action in ("play", "play_pause"):
+            # "play" while playing: the headset lost track of our state, the user
+            # pressed the button to change something - so toggle.
+            np.toggle()
+        elif action == "pause":
+            # Never toggles: some headsets also send it when taken off.
+            if np.playing:
+                np.toggle()
+        elif action in ("next", "previous"):
+            np.skip(1 if action == "next" else -1, shuffle=self.shuffle)
+        elif action in ("forward", "rewind"):
+            np.scrub(1 if action == "forward" else -1)
+            return True
+        return False
+
     def stop(self):
         """Stop button: "back" in every menu; on Home (nowhere left to go back to)
         it stops background music. Returns True if it did something."""
@@ -661,6 +717,10 @@ class UIState:
             self.start_wifi_menu()
         elif key == "playlists":
             self.start_playlist_manage()
+        elif key == "podcast_add":
+            self.podcast_url = self.podcast_error = None
+            self.podcast_note = ""
+            self.screen = SCREEN_PODCAST_ADD
 
     # --- wifi: menu (toggle + known networks + "connect new") -----------------
     def start_wifi_menu(self):
@@ -997,9 +1057,15 @@ class UIState:
         return False
 
     # --- sync: now -------------------------------------------------------------
+    def show_notice(self, text):
+        self.notice = {"text": text, "ts": time.time()}
+
     def start_sync_now(self):
-        self.sync_progress = (0, 1, "")
-        self.sync_error = None
+        """Already running (auto-sync): just show where it is."""
+        if not self.sync_running:
+            self.sync_progress = (0, 1, "")
+            self.sync_error = None
+            self.sync_unavailable = 0
         self.screen = SCREEN_SYNC_PROGRESS
 
     def sync_progress_callback(self, current, total, track_name):
@@ -1034,7 +1100,9 @@ class UIState:
     def playlist_manage_detail_items(self):
         exclude_label = ("Sync wieder einschliessen" if self.playlist_manage_is_excluded()
                           else "Von Sync ausschliessen")
-        delete_label = "Wirklich loeschen?" if self.playlist_manage_confirm_delete else "Playlist loeschen"
+        podcast = podcasts.is_episode(LIBRARY_FILES[self.playlist_manage_idx][0])
+        delete_label = ("Wirklich loeschen?" if self.playlist_manage_confirm_delete
+                        else "Podcast abbestellen" if podcast else "Playlist loeschen")
         return [
             {"key": "exclude", "label": exclude_label},
             {"key": "delete", "label": delete_label},
@@ -1062,7 +1130,11 @@ class UIState:
 
     def _delete_playlist(self, idx):
         name = LIBRARY[idx][0]
-        sync_youtube.delete_playlist(name)
+        feed = podcasts.feed_of(LIBRARY_FILES[idx][0])
+        if feed:
+            podcasts.remove(feed)
+        else:
+            sync_youtube.delete_playlist(name)
         reload_library()
         # Deleting a playlist shifts every LIBRARY index after it, which would
         # silently point now_playing/last_played/current_playlist_idx at the
@@ -1093,7 +1165,7 @@ class UIState:
             self.screen = SCREEN_SETTINGS_ROOT
         elif self.screen == SCREEN_SETTINGS_ROOT:
             self.screen = SCREEN_HOME
-        elif self.screen in (SCREEN_SYNC_LOGIN, SCREEN_SYNC_PROGRESS):
+        elif self.screen in (SCREEN_SYNC_LOGIN, SCREEN_SYNC_PROGRESS, SCREEN_PODCAST_ADD):
             self.sync_login_info = None
             self.screen = SCREEN_SETTINGS_DETAIL
         elif self.screen == SCREEN_BT_DEVICE:

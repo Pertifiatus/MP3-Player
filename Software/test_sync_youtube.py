@@ -29,6 +29,8 @@ class _FakeYDL:
 
     def extract_info(self, url, download):
         vid = url.rsplit("=", 1)[1]
+        if vid.startswith("dead"):
+            raise yt_dlp.DownloadError("Video unavailable. This video is not available")
         if vid.startswith("bad"):
             raise yt_dlp.DownloadError("rate-limited")
         if vid == "boom":
@@ -57,7 +59,7 @@ def _manifest():
 def test_failed_downloads_are_counted_not_silent():
     with tempfile.TemporaryDirectory() as tmp:
         _setup(tmp, {"P": ["ok1", "bad1", "ok2", "bad2"]})
-        failed, total = s.sync_library(lambda *a: None)
+        failed, _, total = s.sync_library(lambda *a: None)
         assert total == 4
         assert [vid for vid, _ in failed] == ["bad1", "bad2"]
         assert "rate-limited" in failed[0][1]
@@ -117,6 +119,30 @@ def test_consecutive_failures_abort_but_keep_progress():
         except RuntimeError as e:
             assert "in Folge" in str(e)
         assert _manifest() == {"P": ["ok1"]}, "ok2 never attempted, ok1 kept"
+
+
+def test_dead_videos_do_not_abort():
+    with tempfile.TemporaryDirectory() as tmp:
+        deads = [f"dead{n}" for n in range(s.MAX_CONSECUTIVE_FAILURES + 2)]
+        _setup(tmp, {"P": ["ok1"] + deads + ["ok2"]})
+        failed, unavailable, _ = s.sync_library(lambda *a: None)
+        assert failed == [] and unavailable == set(deads) and _manifest() == {"P": ["ok1", "ok2"]}
+    assert not s._is_dead_video("Video unavailable. This content isn't available, try again later. "
+                                "The current session has been rate-limited by YouTube for up to an hour.")
+
+
+def test_abort_keeps_tracks_after_the_abort_point():
+    with tempfile.TemporaryDirectory() as tmp:
+        _setup(tmp, {"P": ["ok1", "ok2"]})
+        s.sync_library(lambda *a: None)
+        bads = [f"bad{n}" for n in range(s.MAX_CONSECUTIVE_FAILURES)]
+        _setup(tmp, {"P": ["ok1"] + bads + ["ok2"]})
+        try:
+            s.sync_library(lambda *a: None)
+            assert False, "should abort"
+        except RuntimeError:
+            pass
+        assert _manifest() == {"P": ["ok1", "ok2"]}, "ok2 is on disk, must stay listed"
 
 
 def test_expired_refresh_token_unlinks():

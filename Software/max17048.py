@@ -1,4 +1,4 @@
-"""MAX17048 Li+ fuel gauge driver (raw I2C), VCELL/SOC only.
+"""MAX17048 Li+ fuel gauge driver (raw I2C), VCELL/SOC and the reset flag.
 
 Register map verified against Adafruit's CircuitPython MAX1704x driver
 (github.com/adafruit/Adafruit_CircuitPython_MAX1704x/blob/main/adafruit_max1704x.py) -
@@ -11,6 +11,8 @@ BUS = 1
 
 REG_VCELL = 0x02
 REG_SOC = 0x04
+REG_STATUS = 0x1A
+STATUS_RI = 0x0100  # reset indicator: set at power-up, stays until cleared
 
 
 class MAX17048:
@@ -32,6 +34,16 @@ class MAX17048:
     def read_soc_pct(self):
         """Returns state of charge in percent (can read slightly outside 0-100)."""
         return self._read_word(REG_SOC) / 256.0
+
+    def take_reset(self):
+        """True once after the chip lost power (VBAT dip/loose contact) and guessed its
+        SOC from scratch. Clears the flag, so only the next reset sets it again."""
+        status = self._read_word(REG_STATUS)
+        if not status & STATUS_RI:
+            return False
+        status &= ~STATUS_RI
+        self._bus.i2c_rdwr(i2c_msg.write(self._addr, [REG_STATUS, status >> 8, status & 0xFF]))
+        return True
 
 
 def demo():

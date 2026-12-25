@@ -63,14 +63,21 @@ def test_play_pause_resume_send_expected_commands():
         {"request_id": 1, "error": "success"},
         {"request_id": 2, "error": "success"},
         {"request_id": 3, "error": "success"},
+        {"request_id": 4, "error": "success"},
+        {"request_id": 5, "error": "success"},
+        {"request_id": 6, "error": "success"},
     ])
     p.play("/music/track.opus")
+    p.play("/podcasts/episode.mp3", start=1800)
     p.pause()
     p.resume()
     assert p._file.sent == [
-        {"command": ["loadfile", "/music/track.opus", "replace"], "request_id": 1},
-        {"command": ["set_property", "pause", True], "request_id": 2},
-        {"command": ["set_property", "pause", False], "request_id": 3},
+        {"command": ["set_property", "options/start", "none"], "request_id": 1},  # else the last episode's sticks
+        {"command": ["loadfile", "/music/track.opus", "replace"], "request_id": 2},
+        {"command": ["set_property", "options/start", "1800.0"], "request_id": 3},
+        {"command": ["loadfile", "/podcasts/episode.mp3", "replace"], "request_id": 4},
+        {"command": ["set_property", "pause", True], "request_id": 5},
+        {"command": ["set_property", "pause", False], "request_id": 6},
     ]
 
 

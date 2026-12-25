@@ -68,6 +68,16 @@ PLAYLISTS_API = "https://www.googleapis.com/youtube/v3/playlists"
 MAX_CONSECUTIVE_FAILURES = 5
 
 
+def _is_dead_video(message):
+    """True if this one video is unplayable for good, i.e. says nothing about
+    whether YouTube is blocking us. The rate-limit error ALSO starts with "Video
+    unavailable", so its own wording has to be ruled out first."""
+    m = message.lower()
+    if "rate-limited" in m or "try again later" in m:
+        return False
+    return "video unavailable" in m or "private video" in m
+
+
 class NoCredentialsError(Exception):
     """youtube_credentials.json is missing - see the module docstring."""
 
@@ -292,8 +302,9 @@ def sync_library(progress_callback, excluded=()):
     the library - excluding only opts out of *future* downloads, it isn't the
     same as deleting (see delete_playlist()).
 
-    Returns (failed, total): `failed` is [(video_id, error_message), ...] for
-    every track yt-dlp couldn't download."""
+    Returns (failed, unavailable, total): `failed` is [(video_id, error_message),
+    ...] for tracks that should have downloaded but didn't, `unavailable` the set
+    of video ids YouTube no longer serves at all (nothing a re-sync could fix)."""
     if not is_account_linked():
         raise RuntimeError("Kein YouTube-Konto verknuepft")
     if not wifi_ok_for_sync():
@@ -301,7 +312,8 @@ def sync_library(progress_callback, excluded=()):
 
     all_playlists = list_public_playlists()
     old_manifest_by_name = _previous_manifest_by_name()
-    already_synced = _previously_synced_tracks(old_manifest_by_name)
+    already_synced = {vid: t for vid, t in _previously_synced_tracks(old_manifest_by_name).items()
+                      if os.path.exists(t["file"])}
 
     playlists = [p for p in all_playlists if p[1] not in excluded]
     video_ids_by_playlist = []
@@ -316,14 +328,21 @@ def sync_library(progress_callback, excluded=()):
         # download no callback would ever fire and the screen sat at 0/1.
         progress_callback(0, 0, "Keine Lieder in oeffentlichen Playlists")
 
-    # Not-yet-reached playlists start out as their old manifest entry, so the
-    # per-track writes below never drop already-synced tracks from library.json
-    # if this sync gets cut off partway (power loss, crash).
-    manifest = [old_manifest_by_name.get(title, {"name": title, "cover": None, "tracks": []})
+    manifest = [{"name": title, "cover": old_manifest_by_name.get(title, {}).get("cover"), "tracks": []}
                 for _, title, _ in playlists]
+
+    def save():
+        # Every playlist lists all its tracks that are on disk, reached yet or
+        # not - so a sync cut off anywhere (abort, crash, power loss) never
+        # drops already-synced tracks from library.json.
+        for entry, ids in zip(manifest, video_ids_by_playlist):
+            entry["tracks"] = [already_synced[v] for v in ids if v in already_synced]
+        _write_manifest(manifest)
+
     manifest += [old_manifest_by_name[title] for _, title, _ in all_playlists
                  if title in excluded and title in old_manifest_by_name]
     failed = []  # (video_id, error message)
+    unavailable = set()  # a set: the same dead song can sit in several playlists
     consecutive_failures = 0
     i = 0
     for pl_idx, ((playlist_id, title, cover_url), video_ids) in enumerate(zip(playlists, video_ids_by_playlist)):
@@ -332,9 +351,8 @@ def sync_library(progress_callback, excluded=()):
         cover_path = os.path.join(out_dir, "cover.jpg")
         # ponytail: a changed playlist cover only shows up after deleting
         # cover.jpg (or the playlist) - re-fetching it every sync wasn't worth it.
-        manifest[pl_idx] = {"name": title, "tracks": [],
-                            "cover": cover_path if os.path.exists(cover_path)
-                            else _download_image(cover_url, cover_path)}
+        manifest[pl_idx]["cover"] = (cover_path if os.path.exists(cover_path)
+                                     else _download_image(cover_url, cover_path))
 
         # No "preferredcodec" - that forces FFmpegExtractAudio to transcode
         # (e.g. Opus/WebM -> AAC) even though the source is already audio-only,
@@ -373,8 +391,7 @@ def sync_library(progress_callback, excluded=()):
                 # already_synced also gains every track downloaded earlier in
                 # this same sync, so a song in two playlists is fetched once.
                 existing = already_synced.get(video_id)
-                if existing and os.path.exists(existing["file"]):
-                    manifest[pl_idx]["tracks"].append(existing)
+                if existing:
                     progress_callback(i, total, f"{existing['artist']} - {existing['title']} (bereits vorhanden)")
                     continue
 
@@ -384,16 +401,22 @@ def sync_library(progress_callback, excluded=()):
                     # region-locked/deleted/private-since-listed/rate-limited - skip,
                     # keep syncing, but count it: these used to vanish silently
                     # (23.09.2026: 2 of several hundred tracks actually landed).
-                    failed.append((video_id, str(e)))
                     print(f"sync: {video_id} fehlgeschlagen: {e}", flush=True)
                     progress_callback(i, total, f"{video_id} (fehlgeschlagen)")
+                    if _is_dead_video(str(e)):
+                        # Retried (and failing) on every sync, with everything in
+                        # between skipped as "already there" - counting these made
+                        # five dead videos abort each sync at the same spot (15.12.2026).
+                        unavailable.add(video_id)
+                        continue
+                    failed.append((video_id, str(e)))
                     consecutive_failures += 1
                     if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                         # Almost always YouTube's rate limit ("for up to an
                         # hour") - every remaining track would fail too, each
                         # after a 10-20s sleep. Stop; the next sync picks up
                         # whatever is still missing.
-                        _write_manifest(manifest)
+                        save()
                         raise RuntimeError(f"{consecutive_failures} Fehler in Folge, YouTube blockt vermutlich - "
                                            f"spaeter erneut synchronisieren ({str(e)[:60]})")
                     continue
@@ -407,18 +430,17 @@ def sync_library(progress_callback, excluded=()):
                 )
                 track = {"video_id": video_id, "title": track_title, "artist": artist, "duration": duration,
                          "file": file_path, "cover": cover_path}
-                manifest[pl_idx]["tracks"].append(track)
                 already_synced[video_id] = track
-                _write_manifest(manifest)
+                save()
                 progress_callback(i, total, f"{artist} - {track_title}")
 
-    _write_manifest(manifest)
+    save()
     # Only after a sync that ran to the end, and never off an empty playlist
     # listing (an API hiccup must not wipe the whole library): drop audio of
     # playlists that vanished/were renamed on YouTube, plus leftover .part files.
     if all_playlists:
         _prune_unreferenced(manifest)
-    return failed, total
+    return failed, unavailable, total
 
 
 def _write_manifest(manifest):

@@ -13,6 +13,8 @@ FADE_IN_S = 0.15
 HOLD_S = 2.0
 FADE_OUT_S = 1.0
 PULSE_PERIOD_S = 1.5
+CHARGE_PERIOD_S = 2.0    # charging: one fill-up of the battery LEDs
+CHARGE_FADE = 0.3        # last share of it: the filled-up part fades out again
 
 WIFI_COLOR = (0, 255, 0)
 BT_COLOR = (0, 0, 255)
@@ -21,12 +23,15 @@ BATTERY_COLOR = (255, 255, 255)
 SPARKLE_S = 1.5          # shuffle button: stars flash across all 6 LEDs
 SPARKLE_STAR_S = 0.3     # one star: instant flash, quick fade
 SPARKLE_STARS = 18       # 3 per LED
+SHUTDOWN_S = 1.4         # power-off: glow shrinks from both ends into the middle
+SHUTDOWN_FADE_IN_S = 0.3
+SHUTDOWN_COLORS = ((255, 190, 90), (255, 20, 0))  # warm white -> ember
 SPARKLE_COLOR = (40, 40, 40)  # faint, like DISCONNECTED_COLOR
 MODE_COLORS = {"volume": (255, 204, 0), "skip": (10, 132, 255)}
 
 UP_VECTOR = (0.016, -0.999, 0.038)  # "LEDs up" = QMI8658A -Y, measured on Board 2 (14.12.2026)
 STATUS_PATH = "/dev/shm/mp3player_leds.json"
-DEFAULT_STATUS = {"wifi": "off", "bt": "off", "mode_cue": None, "screen_on": True}
+DEFAULT_STATUS = {"wifi": "off", "bt": "off", "mode_cue": None, "screen_on": True, "charging": False}
 
 _BLACK = (0, 0, 0)
 
@@ -37,6 +42,18 @@ def battery_levels(pct):
     if pct is None:
         return [0.0] * 4
     return [max(0.0, min(1.0, (pct - 25 * i) / 25)) for i in range(4)]
+
+
+def charge_levels(pct, t):
+    """Like battery_levels, but the LED being charged and the ones above it fill up
+    over and over; the LEDs already full stay on. Just full at 100 %."""
+    if pct is None or pct >= 100:
+        return battery_levels(pct)
+    phase = t % CHARGE_PERIOD_S / CHARGE_PERIOD_S
+    full = int(max(0, pct) // 25)
+    fill = battery_levels(25 * full + (100 - 25 * full) * min(1.0, phase / (1 - CHARGE_FADE)))
+    fade = min(1.0, (1 - phase) / CHARGE_FADE)
+    return [1.0 if i < full else fill[i] * fade for i in range(4)]
 
 
 def tilt_deg(accel, up=UP_VECTOR):
@@ -102,9 +119,9 @@ def _scale(color, level):
     return tuple(int(round(c * level)) for c in color)
 
 
-def status_frame(*, battery_pct, wifi, bt, wifi_cue, bt_cue, tilt, mode_cue, now):
+def status_frame(*, battery_pct, wifi, bt, wifi_cue, bt_cue, tilt, mode_cue, now, charging=False):
     frame = [_BLACK] * 6
-    for i, fill in enumerate(battery_levels(battery_pct)):
+    for i, fill in enumerate(charge_levels(battery_pct, now) if charging else battery_levels(battery_pct)):
         frame[i] = _scale(BATTERY_COLOR, fill * tilt)
     mode_color = MODE_COLORS.get(mode_cue[0]) if mode_cue else None
     if mode_color and mode_cue[1] > 0:
@@ -128,6 +145,17 @@ def sparkle_frame(elapsed, seed):
         if 0 <= t < SPARKLE_STAR_S:
             levels[i % 6] = max(levels[i % 6], (1 - t / SPARKLE_STAR_S) ** 2)
     return tuple(_scale(SPARKLE_COLOR, lv) for lv in levels)
+
+
+def shutdown_frame(elapsed):
+    """Sunset for SHUTDOWN_S seconds, then None (= dark)."""
+    if not 0 <= elapsed < SHUTDOWN_S:
+        return None
+    t = max(0.0, (elapsed - SHUTDOWN_FADE_IN_S) / (SHUTDOWN_S - SHUTDOWN_FADE_IN_S))
+    color = tuple(a + (b - a) * t for a, b in zip(*SHUTDOWN_COLORS))
+    fade_in = min(1.0, elapsed / SHUTDOWN_FADE_IN_S)
+    radius = 3 * (1 - t)
+    return [_scale(color, fade_in * max(0.0, min(1.0, radius - abs(i - 2.5) + 0.5))) for i in range(6)]
 
 
 def write_status(status, path=STATUS_PATH):

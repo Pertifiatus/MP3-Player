@@ -61,7 +61,7 @@ grep -q '^core_freq_min=' /boot/firmware/config.txt \
 pip3 install --break-system-packages \
   luma.lcd luma.oled \
   adafruit-circuitpython-gc9a01a adafruit-blinka adafruit-blinka-displayio \
-  adafruit-circuitpython-neopixel rpi_ws281x smbus2
+  adafruit-circuitpython-neopixel rpi_ws281x smbus2 segno
 
 # yt-dlp specifically: --upgrade, and separate from the install above - piwheels
 # (the ARM wheel cache pip resolves against here) lags PyPI's source releases,
@@ -97,21 +97,6 @@ Restart=no
 
 [Install]
 WantedBy=sysinit.target
-EOF
-
-sudo tee /etc/systemd/system/gpio16-poweroff.service > /dev/null <<'EOF'
-[Unit]
-Description=Drive GPIO16 low to cut power (TPS63020 EN release) on poweroff/halt
-DefaultDependencies=no
-After=gpio16-hold.service
-Before=poweroff.target halt.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/gpioset -c gpiochip0 16=0
-
-[Install]
-WantedBy=poweroff.target halt.target
 EOF
 
 sudo tee /etc/systemd/system/gpio9-pullup.service > /dev/null <<'EOF'
@@ -175,12 +160,12 @@ sudo cp "$SCRIPT_DIR/led_service.service" /etc/systemd/system/
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now gpio16-hold.service
-sudo systemctl enable gpio16-poweroff.service
 sudo systemctl enable --now gpio9-pullup.service
 sudo systemctl enable --now bluetooth-unblock.service
 sudo systemctl enable mp3player.service
 sudo systemctl enable charge_control.service
 sudo systemctl enable led_service.service
+sudo bash "$SCRIPT_DIR/install_shutdown.sh"  # cuts GPIO16 after unmounting
 
 # --- PipeWire/WirePlumber Bluetooth audio (user services, see connectivity.py's
 # setup notes and player.py's --ao=pipewire) ---

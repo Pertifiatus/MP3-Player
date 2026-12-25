@@ -133,7 +133,9 @@ def _home(img, draw, view, status):
     _tile(draw, box)
     pct = status.battery_pct
     _put(draw, box, (190, 112), "--" if pct is None else f"{round(pct)}%", _g(20), DIM if pct is None else LIME)
-    _put(draw, box, (190, 136), "Lädt" if status.charging else "Akku", _g(10, 500), DIM)
+    # Runtime estimate once battery_eta.py has one
+    sub = "Lädt" if status.charging else "Akku" if status.eta_min is None else ui_common.format_eta(status.eta_min)
+    _put(draw, box, (190, 136), sub, _g(10, 500), DIM)
 
     settings = items.get("settings")
     box = (14, 158, 140, 226)
@@ -392,7 +394,7 @@ def draw_status(img, sv, ctx):
     sv = dataclasses.replace(sv, show_labels=False)
     ui_common.draw_ring_status(img, sv, {"track": (40, 40, 42), "fill": LIME, "low": PINK, "off": TILE2,
                                          "wifi": TEXT, "bt": BLUE, "text": DIM, "accent": LIME,
-                                         "font": _g(10, 500), "segments": 0})
+                                         "font": _g(10, 500)})
 
 
 def draw_quick_connect(img, qc, ctx):

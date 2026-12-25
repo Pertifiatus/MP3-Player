@@ -1,7 +1,7 @@
 """Pure-logic tests for led_status - no hardware needed. Run: python test_led_status.py"""
-from led_status import (battery_levels, tilt_deg, tilt_level, cue_level, wireless_status, TiltGate,
+from led_status import (battery_levels, charge_levels, CHARGE_PERIOD_S, tilt_deg, tilt_level, cue_level, wireless_status, TiltGate,
                         status_frame, read_status, write_status, DEFAULT_STATUS,
-                        WIFI_COLOR, BT_COLOR, DISCONNECTED_COLOR, sparkle_frame, SPARKLE_S, SPARKLE_COLOR)
+                        WIFI_COLOR, BT_COLOR, DISCONNECTED_COLOR, sparkle_frame, shutdown_frame, SHUTDOWN_S, SPARKLE_S, SPARKLE_COLOR)
 
 
 def test_battery_levels():
@@ -11,6 +11,21 @@ def test_battery_levels():
     assert battery_levels(60) == [1.0, 1.0, 0.4, 0.0]
     assert battery_levels(100) == [1.0] * 4
     assert battery_levels(120) == [1.0] * 4
+
+
+def test_charge_levels_fill_up_above_the_full_leds():
+    frames = [charge_levels(60, CHARGE_PERIOD_S * k / 100) for k in range(100)]
+    assert all(f[:2] == [1.0, 1.0] for f in frames)
+    assert frames[0][2:] == [0.0, 0.0] and max(f[2] for f in frames) == max(f[3] for f in frames) == 1.0
+    assert all(f[2] >= f[3] for f in frames) and frames[-1][2] < 0.05  # bottom up, no jump at the loop
+    assert max(charge_levels(99, CHARGE_PERIOD_S * k / 100)[3] for k in range(100)) == 1.0
+    assert charge_levels(100, 0.1) == [1.0] * 4 and charge_levels(None, 0.1) == [0.0] * 4
+
+
+def test_charging_shows_only_while_the_leds_are_on():
+    kw = dict(battery_pct=60, wifi="off", bt="off", wifi_cue=0, bt_cue=0, mode_cue=None, now=1.0, charging=True)
+    assert max(map(max, status_frame(tilt=0.0, **kw))) == 0
+    assert status_frame(tilt=1.0, **kw)[3] != (0, 0, 0)  # above the real 60 %
 
 
 def test_tilt_deg_and_level():
@@ -27,6 +42,15 @@ def test_cue_level_envelope():
     assert cue_level(0.15) == 1.0 and cue_level(2.15) == 1.0
     assert abs(cue_level(2.65) - 0.5) < 1e-9
     assert cue_level(3.15) == 0.0
+
+
+def test_shutdown_frame_shrinks_to_the_middle_and_ends_dark():
+    assert max(map(max, shutdown_frame(0))) == 0  # fades in, no jump
+    assert all(max(c) > 100 for c in shutdown_frame(0.3))
+    late = shutdown_frame(SHUTDOWN_S * 0.75)
+    assert max(late[0]) == max(late[5]) == 0 < max(late[2]) and late == late[::-1]
+    assert max(map(max, shutdown_frame(SHUTDOWN_S - 0.02))) < 200
+    assert shutdown_frame(SHUTDOWN_S) is None
 
 
 def test_wireless_status():

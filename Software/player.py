@@ -137,7 +137,10 @@ class AudioPlayer:
 
     # --- playback control ------------------------------------------------------
 
-    def play(self, path):
+    def play(self, path, start=0):
+        # "start" as a property, not a loadfile argument: that argument's position
+        # differs between mpv versions. Set every time - it sticks across files.
+        self._command("set_property", "options/start", f"{start:.1f}" if start else "none")
         self._command("loadfile", path, "replace")
 
     def pause(self):

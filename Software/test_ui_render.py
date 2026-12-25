@@ -365,8 +365,8 @@ def test_font_loader_never_raises_for_missing_files():
 
 
 def test_variable_font_weight_is_applied():
-    regular = ui_common.font("Nunito[wght].ttf", 20)
-    bold = ui_common.font("Nunito[wght].ttf", 20, weight=800)
+    regular = ui_common.font("SpaceGrotesk[wght].ttf", 20)
+    bold = ui_common.font("SpaceGrotesk[wght].ttf", 20, weight=800)
     assert bold.getlength("Bibliothek") > regular.getlength("Bibliothek")
 
 
@@ -376,23 +376,6 @@ def test_glyph_safe_falls_back_to_ascii_for_missing_symbols():
     assert ui_common.glyph_safe("Verbinden → Über", pixel) == "Verbinden -> Über"
     assert ui_common.fit(LONG, pixel, 60).endswith(("…", "..."))
     assert ui_common.font("PixelifySans[wght].ttf", 10).getlength(ui_common.fit(LONG, pixel, 60)) <= 60
-
-
-def test_window_rows_fill_from_the_top_and_keep_the_selection_visible():
-    # settings forms: rows start right under the header instead of centering the
-    # selection (which left the top half empty while the first row was selected)
-    rows = list(ui_common.window_rows(6, 0, top=60, bottom=200, pitch=30))
-    assert [i for i, _, _, _ in rows] == [0, 1, 2, 3] and rows[0][1] == 75
-    assert [i for i, _, _, _ in ui_common.window_rows(6, 5, top=60, bottom=200, pitch=30)] == [2, 3, 4, 5]
-    assert [i for i, _, _, _ in ui_common.window_rows(2, 1, top=60, bottom=200, pitch=30)] == [0, 1]
-    assert all(off == i - 3 for i, _, _, off in ui_common.window_rows(6, 3, top=60, bottom=200, pitch=30))
-
-
-def test_list_rows_stay_inside_the_round_safe_area():
-    rows = list(ui_common.list_rows(60, 30, 40))
-    assert [off for _, _, _, off in rows] == [-2, -1, 0, 1, 2]
-    assert all(half >= 40 for _, _, half, _ in rows)
-    assert [i for i, _, _, _ in ui_common.list_rows(3, 0, 40)] == [0, 1, 2]
 
 
 def test_pixelhaus_camera_snaps_first_then_flies_and_settles():
@@ -516,6 +499,20 @@ def test_mode_icon_shows_in_every_design_then_goes_away():
     s.led_mode_cue = {"mode": "skip", "ts": time.time()}
     s.screen = ui_state.SCREEN_HOME
     assert ui_render.ui_views.mode_icon(s) is None, "player only"
+
+
+def test_bento_home_shows_runtime_only_on_battery():
+    s = make_state()
+    s.settings.set("display", "theme", "bento")
+    s.battery_pct = 73
+    tile = lambda: ui_render.render(s).crop((158, 126, 226, 148)).tobytes()
+    unknown = tile()
+    s.battery_eta_min = 190
+    assert tile() != unknown, "runtime replaces the plain label"
+    s.charging = True
+    charging = tile()
+    s.battery_eta_min = None
+    assert tile() == charging, "no runtime while charging"
 
 
 if __name__ == "__main__":

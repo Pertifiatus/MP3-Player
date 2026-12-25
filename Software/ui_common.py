@@ -316,9 +316,37 @@ def glyph_safe(text, f):
 @functools.lru_cache(maxsize=8192)
 def text_len(s, f):
     """Cached advance width. Measuring is surprisingly slow for the heavily
-    hinted bundled fonts (ShareTechMono, Rajdhani: ~0.4 ms per call, measured),
+    hinted bundled fonts (up to ~0.4 ms per call, measured),
     and menus measure the same strings every frame."""
+    if _needs_tick(s, f):
+        return f.getlength(s[1:]) + _tick_w(f)
     return f.getlength(s)
+
+
+# Leading "✓" (heard podcast episodes): nearly none of the bundled fonts has it and
+# no ASCII stand-in reads as one, so it's drawn as two strokes instead.
+def _needs_tick(s, f):
+    return s.startswith("✓") and not _has_glyph(f, "✓")
+
+
+def _tick_w(f):
+    return round(f.size * 0.7)
+
+
+def _tick_mask(s, f, anchor, mode):
+    w, rest = _tick_w(f), s[1:]
+    m, ox, oy = _text_mask(rest, f, anchor, mode)
+    top = f.getbbox("X", anchor="l" + anchor[1])
+    h = top[3] - top[1]  # cap height: the tick sits on the same line as the letters
+    y0, y1 = min(oy, top[1]), max(oy + m.height, top[3])
+    shift = {"l": w, "m": w / 2, "r": 0}[anchor[0]]
+    left = round({"l": 0, "m": -f.getlength(rest) / 2 - w / 2, "r": -f.getlength(rest) - w}[anchor[0]])
+    out = Image.new("L", (max(1, round(ox + shift) - left + m.width), y1 - y0), 0)
+    out.paste(m, (round(ox + shift) - left, oy - y0))
+    y = top[1] - y0
+    ImageDraw.Draw(out).line([(1, y + h * 0.55), (w * 0.38, y + h - 1), (w - 2, y + 1)], fill=255,
+                             width=max(1, round(f.size / 9)))
+    return out, left, y0
 
 
 @functools.lru_cache(maxsize=4096)
@@ -343,6 +371,8 @@ def _text_mask(s, f, anchor, mode):
     """Rendered text as an L mask + its offset from the anchor point. Cached for
     the same reason as text_len: rendering one line costs up to ~1.7 ms with the
     hinted fonts, and most strings repeat from frame to frame."""
+    if _needs_tick(s, f):
+        return _tick_mask(s, f, anchor, mode)
     x0, y0, x1, y1 = f.getbbox(s, anchor=anchor)
     m = Image.new("L", (max(1, x1 - x0), max(1, y1 - y0)), 0)
     d = ImageDraw.Draw(m)
@@ -382,40 +412,11 @@ def wrap(text_, f, max_w, max_lines=None):
     return lines
 
 
-@functools.lru_cache(maxsize=32)
-def circle_mask(d):
-    m = Image.new("L", (int(d), int(d)), 0)
-    ImageDraw.Draw(m).ellipse([0, 0, int(d) - 1, int(d) - 1], fill=255)
-    return m
-
-
 @functools.lru_cache(maxsize=64)
 def rounded_mask(w, h, r):
     m = Image.new("L", (int(w), int(h)), 0)
     ImageDraw.Draw(m).rounded_rectangle([0, 0, int(w) - 1, int(h) - 1], radius=int(r), fill=255)
     return m
-
-
-def list_rows(n, sel, pitch, center_y=W / 2, min_half=40):
-    """Rows of a selection-centered vertical list that land inside the round safe
-    area: yields (index, y_center, half_width, offset), offset = index - sel."""
-    for i in range(max(0, sel - 4), min(n, sel + 5)):
-        y = center_y + (i - sel) * pitch
-        half = safe_half_width(y)
-        if half >= min_half:
-            yield i, y, half, i - sel
-
-
-def window_rows(n, sel, top, bottom, pitch):
-    """Rows of a top-anchored scrolling list (settings forms): as many rows of
-    `pitch` as fit between top and bottom, scrolled so the selection stays in
-    view (centered once the list is long enough to scroll). Yields
-    (index, y_center, half_width, offset) like list_rows."""
-    visible = max(1, int((bottom - top) // pitch))
-    start = max(0, min(sel - visible // 2, n - visible))
-    for i in range(start, min(n, start + visible)):
-        y = top + (i - start + 0.5) * pitch
-        yield i, y, safe_half_width(y), i - sel
 
 
 def busy_phase(period=1.0, steps=4):
@@ -516,17 +517,15 @@ def draw_ring_status(img, sv, st):
     """Battery arc + WLAN/BT dots + %/ETA labels at the shared, hardware-tuned
     RING_* geometry, styled by dict `st`:
       fill, off, wifi, bt, text, accent, font   required
-      track (None = no track), low (<= 20 %), bolt, segments (0 = continuous
-      with round caps), dot ("circle" | "square" | "diamond")."""
+      track (None = no track), low (<= 20 %), bolt."""
     draw = ImageDraw.Draw(img)
-    seg = st.get("segments", 0)
     if st.get("track") is not None:
-        _ring_band(img, RING_FAR_DEG, RING_ANCHOR_DEG, st["track"], seg)
+        _ring_band(img, RING_FAR_DEG, RING_ANCHOR_DEG, st["track"])
     if sv.battery_pct is not None:
         pct = max(0, min(100, round(sv.battery_pct)))
         if pct > 0:
             bound = RING_FAR_DEG + (RING_ANCHOR_DEG - RING_FAR_DEG) * pct / 100
-            _ring_band(img, RING_FAR_DEG, bound, st.get("low", st["fill"]) if pct <= 20 else st["fill"], seg)
+            _ring_band(img, RING_FAR_DEG, bound, st.get("low", st["fill"]) if pct <= 20 else st["fill"])
         if sv.charging:
             lightning_bolt(draw, *ring_point(180), 14, st.get("bolt", st["accent"]))
         if sv.show_labels:
@@ -537,57 +536,39 @@ def draw_ring_status(img, sv, st):
                 _ring_label(draw, px, py, f"{round(sv.watts)}W", f, st["accent"])
             elif not sv.charging and sv.eta_min is not None:
                 _ring_label(draw, px, py, format_eta(sv.eta_min), f, st["text"])
-    shape = st.get("dot", "circle")
-    _ring_dot(draw, WIFI_DOT_DEG, st["wifi"], st["off"], sv.wifi_on, sv.wifi_connected, shape)
-    _ring_dot(draw, BT_DOT_DEG, st["bt"], st["off"], sv.bt_on, sv.bt_connected, shape)
+    _ring_dot(draw, WIFI_DOT_DEG, st["wifi"], st["off"], sv.wifi_on, sv.wifi_connected)
+    _ring_dot(draw, BT_DOT_DEG, st["bt"], st["off"], sv.bt_on, sv.bt_connected)
 
 
 def _ring_label(draw, x_center, y, s, f, fill):
     text(draw, (x_center, y), s, f, fill, anchor="ma")
 
 
-def _ring_band(img, a, b, color, segments):
+def _ring_band(img, a, b, color):
     lo, hi = sorted((a, b))
-    img.paste(color, (0, 0, W, W), _band_mask(round(lo, 2), round(hi, 2), segments))
+    img.paste(color, (0, 0, W, W), _band_mask(round(lo, 2), round(hi, 2)))
 
 
 @functools.lru_cache(maxsize=256)
-def _band_mask(lo, hi, segments):
-    """L mask of one ring band from lo to hi degrees: continuous with round caps,
-    or `segments` separated ticks. Cached and pasted once - drawing ~30
-    pieslices with a full-frame paste each per frame was the single biggest
-    render cost of a segmented ring (measured)."""
+def _band_mask(lo, hi):
+    """L mask of one ring band from lo to hi degrees, with round caps."""
     m = Image.new("L", (W, W), 0)
     d = ImageDraw.Draw(m)
     outer = RING_R + RING_WIDTH / 2
     box = [W / 2 - outer, W / 2 - outer, W / 2 + outer, W / 2 + outer]
-    if not segments:
-        d.pieslice(box, lo, hi, fill=255)
-    else:
-        span = (RING_ANCHOR_DEG - RING_FAR_DEG) / segments
-        for k in range(segments):
-            s0 = max(lo, RING_FAR_DEG + k * span + 1.2)
-            s1 = min(hi, RING_FAR_DEG + (k + 1) * span - 1.2)
-            if s1 > s0:
-                d.pieslice(box, s0, s1, fill=255)
+    d.pieslice(box, lo, hi, fill=255)
     inner = RING_R - RING_WIDTH / 2
     d.ellipse([W / 2 - inner, W / 2 - inner, W / 2 + inner, W / 2 + inner], fill=0)
-    if not segments:
-        cap = RING_WIDTH / 2
-        for deg in (lo, hi):
-            x, y = ring_point(deg)
-            d.ellipse([x - cap, y - cap, x + cap, y + cap], fill=255)
+    cap = RING_WIDTH / 2
+    for deg in (lo, hi):
+        x, y = ring_point(deg)
+        d.ellipse([x - cap, y - cap, x + cap, y + cap], fill=255)
     return m
 
 
-def _ring_dot(draw, deg, color, off_color, on, connected, shape):
+def _ring_dot(draw, deg, color, off_color, on, connected):
     """Off wins over a stale "connected" (StatusWorker polls only every ~10 s)."""
     x, y = ring_point(deg)
     r = DOT_R
     fill, outline = (off_color, None) if not on else ((color, None) if connected else (None, color))
-    if shape == "diamond":
-        draw.polygon([(x, y - r), (x + r, y), (x, y + r), (x - r, y)], fill=fill, outline=outline)
-    elif shape == "square":
-        draw.rectangle([x - r + 1, y - r + 1, x + r - 1, y + r - 1], fill=fill, outline=outline, width=2)
-    else:
-        draw.ellipse([x - r, y - r, x + r, y + r], fill=fill, outline=outline, width=2)
+    draw.ellipse([x - r, y - r, x + r, y + r], fill=fill, outline=outline, width=2)

@@ -1,5 +1,6 @@
 """Main UI loop for the front display (GC9A01), driven by ButtonBox + QMI8658A."""
 import os
+import signal
 import threading
 import time
 
@@ -11,11 +12,16 @@ import displayio
 import adafruit_gc9a01a
 
 import player
+import podcast_web
+import podcasts
 import ui_state
 import ui_render
 import connectivity
 import sync_youtube
 from buttonbox import ButtonBox, ThreadedPoller
+from headset import HeadsetButtons
+from battery_eta import DrainEstimator
+from battery_log import BatteryLog
 from power_button import PowerButton, LowBatteryMonitor, IdleShutdownTimer, trigger_shutdown
 from settings import Settings
 from qmi8658 import QMI8658, magnitude, SHAKE_THRESHOLD_G, FLIP_STILL_G
@@ -41,11 +47,7 @@ QUICK_CONNECT_REDRAW_INTERVAL = 0.1  # animates the hold-ring, and catches BTWor
                                       # the success case is already caught by the state.screen change below
 ANIM_REDRAW_INTERVAL = 0.05  # design animations (Pixelhaus camera flight) - effectively "as fast
                              # as the SPI push allows"; ui_render.animating() is False otherwise
-BATTERY_POLL_INTERVAL = 30  # SOC changes slowly - no reason to hit I2C more often
-LOW_BATTERY_POLL_INTERVAL = 5  # at/under LOW_BATTERY_POLL_PCT the cell can sag fast under load, 30s is too slow to catch it
-LOW_BATTERY_POLL_PCT = 10
-ETA_CALC_INTERVAL = 60  # remaining-runtime estimate: recompute/smooth at most once a minute
-ETA_SMOOTHING = 0.3  # EMA weight for the newest sample - low so the estimate doesn't jump around
+BATTERY_POLL_INTERVAL = 5  # plugging in should show a reaction, and a nearly empty cell can sag fast under load
 AUTO_SYNC_COOLDOWN_S = 3 * 3600  # "Auto-Sync bei Ladegeraet": the 80% limit toggles charging on/off by
                                  # itself - without a cooldown every re-enable would start another sync
 STATUS_POLL_INTERVAL = 10  # WLAN/BT "connected" check - cheap nmcli/bluetoothctl queries, no scan involved
@@ -158,25 +160,48 @@ class SyncWorker:
                 return
 
     def start_sync(self):
+        """False if the worker is still busy (sync running, login pending)."""
         if self._thread and self._thread.is_alive():
-            return
+            return False
+        self.state.sync_running = True
         self._thread = threading.Thread(target=self._sync_loop, daemon=True)
         self._thread.start()
+        return True
 
     def _sync_loop(self):
         # Reset here, not only in ui_state.start_sync_now(): the auto-sync on
         # plugging in starts a sync without going through that screen.
         self.state.sync_progress = (0, 1, "")
         self.state.sync_error = None
+        self.state.sync_unavailable = 0
         try:
             excluded = self.state.settings.get("sync", "excluded_playlists")
-            failed, total = sync_youtube.sync_library(self.state.sync_progress_callback, excluded=excluded)
+            if not sync_youtube.wifi_ok_for_sync():
+                raise RuntimeError("Mobilfunk-Verbindung erkannt, Sync uebersprungen")
+            # Podcasts first: quick, and no YouTube rate limit can cut them off.
+            self.state.sync_stage = "podcasts"
+            pod_failed = podcasts.sync(self.state.sync_progress_callback, excluded=excluded)
+            self.state.sync_stage = "music"
+            self.state.sync_progress = (0, 1, "")
+            self.state.library_stale = True
+            failed, unavailable, total = [], (), 0
+            if sync_youtube.is_account_linked() or not podcasts.load():
+                failed, unavailable, total = sync_youtube.sync_library(self.state.sync_progress_callback,
+                                                                       excluded=excluded)
+            else:
+                self.state.sync_progress_callback(1, 1, "")  # podcasts only, no YouTube account
+            self.state.sync_unavailable = len(unavailable)
+            if pod_failed:
+                self.state.sync_error = f"Podcast {pod_failed[0][0]}: {pod_failed[0][1][:80]}"
             if failed:
                 self.state.sync_error = f"{len(failed)} von {total} Liedern fehlgeschlagen: {failed[0][1][:80]}"
+            print(f"Sync fertig: {total} Eintraege, {len(failed)} fehlgeschlagen, "
+                  f"{len(unavailable)} Lieder nicht verfuegbar, {len(pod_failed)} Podcast-Fehler", flush=True)
         except Exception as e:
             # Not just RuntimeError: anything else (network timeout, unexpected
             # yt-dlp output) used to kill this thread silently.
             self.state.sync_error = str(e)
+            print(f"Sync abgebrochen: {type(e).__name__}: {e}", flush=True)
         finally:
             # library.json is written per track, so even an aborted sync has
             # something new to show. Reloaded by the main loop, not here: background
@@ -184,6 +209,7 @@ class SyncWorker:
             self.state.library_stale = True
             # an expired login unlinks the token mid-sync - keep the "Konto" row honest
             self.state.settings.set("sync", "account_linked", sync_youtube.is_account_linked())
+            self.state.sync_running = False
 
 
 class BTWorker:
@@ -348,14 +374,15 @@ class PlaybackSync:
     def _reset(self):
         if self._track_key is not None or self._pending_key is not None:
             self.player.stop()
+            podcasts.save_positions()
         self._track_key = None
         self._pending_key = None
         self._playing = None
 
-    def _load(self, file_path, track_key, playing):
+    def _load(self, file_path, track_key, playing, start):
         print(f"[playback] _load starting: track_key={track_key} file={file_path!r} playing={playing}", flush=True)
         try:
-            self.player.play(file_path)
+            self.player.play(file_path, start=start)
             print(f"[playback] play() returned OK for {track_key}", flush=True)
             if not playing:
                 self.player.pause()
@@ -389,7 +416,11 @@ class PlaybackSync:
                   f"(prev track_key={self._track_key}, pending={self._pending_key})", flush=True)
             self._pending_key = track_key
             self._playing = np.playing
-            self._thread = threading.Thread(target=self._load, args=(file_path, track_key, np.playing), daemon=True)
+            podcasts.save_positions()  # of the episode being left, if it was one
+            start = podcasts.resume_position(file_path, np.current()[2]) if podcasts.is_episode(file_path) else 0
+            np.position = start
+            self._thread = threading.Thread(target=self._load, args=(file_path, track_key, np.playing, start),
+                                            daemon=True)
             self._thread.start()
             return
         if track_key == self._pending_key:
@@ -398,6 +429,7 @@ class PlaybackSync:
         if self._playing != np.playing:
             (self.player.resume() if np.playing else self.player.pause())
             self._playing = np.playing
+            podcasts.save_positions()
 
         # A track we believe is loaded (track_key == self._track_key) but that
         # mpv now reports idle for has ended - naturally, or it failed to open,
@@ -411,6 +443,8 @@ class PlaybackSync:
         pos = self.player.position()
         if pos is not None:
             np.position = pos
+            if podcasts.is_episode(file_path):
+                podcasts.remember_position(file_path, pos, np.current()[2])
 
 
 def handle_event(state, event, worker, bt_worker, wifi_worker, audio_player, knob_held, knob_rotated_while_held):
@@ -587,11 +621,24 @@ def apply_motion_features(state):
                               now=time.monotonic())
 
 
+drain = DrainEstimator()
+
+
+def _on_sigterm(*_):
+    """Service restart and poweroff both end here: keep the exact podcast position
+    instead of the last periodic save, and this session's battery drain. os._exit: as abrupt as without a handler."""
+    podcasts.save_positions()
+    drain.save()
+    os._exit(0)
+
+
 def main():
+    signal.signal(signal.SIGTERM, _on_sigterm)
     settings = Settings()
     display_bus, display, backlight = init_display()
     sink = FrameSink(display_bus)
     buttons = ThreadedPoller(ButtonBox())
+    headset_buttons = HeadsetButtons()
     power_button = PowerButton()
     state = ui_state.UIState(settings)
     worker = SyncWorker(state)
@@ -640,17 +687,17 @@ def main():
     last_motion_poll = time.monotonic()
     last_battery_poll = time.monotonic() - BATTERY_POLL_INTERVAL  # fire on the first iteration, not after a full interval
     low_battery = LowBatteryMonitor()
-    last_eta_calc = time.monotonic() - ETA_CALC_INTERVAL
     last_auto_sync = time.monotonic() - AUTO_SYNC_COOLDOWN_S
-    eta_prev_soc = None
-    eta_prev_time = None
-    eta_smoothed_rate = None  # %/minute, None until at least one sample pair exists
+    on_battery = True
+    charge_status = None
+    battery_history = BatteryLog()
     last_bt_redraw = time.monotonic()
     last_wifi_redraw = time.monotonic()
     last_wifi_rescan = time.monotonic()
     last_sync_redraw = time.monotonic()
     last_qc_redraw = time.monotonic()
     last_anim_redraw = time.monotonic()
+    was_animating = sync_was_running = False
     last_rendered_screen = state.screen
     last_activity = time.monotonic()
     idle_shutdown = IdleShutdownTimer(last_activity)
@@ -661,6 +708,14 @@ def main():
     last_led_status = None
     led_write_failed = False
     last_track = None
+    podcast_page_open = False
+
+    def on_podcast_change(text):  # called from the web server's thread
+        state.podcast_note = text
+        state.library_stale = True
+        state.sync_requested = True
+
+    podcast_page = podcast_web.PodcastWeb(on_podcast_change)
 
     while True:
         loop_start = time.monotonic()
@@ -674,6 +729,7 @@ def main():
                 or state.bt_action_status == "working"),
             "mode_cue": state.led_mode_cue,
             "screen_on": not screen_off,  # status LEDs stay dark while the display sleeps
+            "charging": state.charging,  # battery LEDs animate
         }
         if state.status_polled and led_status_now != last_led_status:
             try:
@@ -701,6 +757,16 @@ def main():
                 knob_held = False
             elif event["type"] == "rotate" and knob_held:
                 knob_rotated_while_held = True
+
+        # No wake_screen()/last_activity here: pressed with the device in the
+        # pocket. Redraw comes from the track_now check below.
+        state.headset_ears(headset_buttons.ears)
+        for action in headset_buttons.poll():
+            print(f"[{time.monotonic():.3f}] headset: {action}", flush=True)
+            if state.headset_action(action):
+                file_path = state.now_playing.current_file()
+                if file_path and os.path.exists(file_path):
+                    playback.player.seek(state.now_playing.position)
 
         # Catches a screen change made by a background worker (SyncWorker,
         # BTWorker) between two of this loop's iterations - the periodic
@@ -766,6 +832,24 @@ def main():
             settings.set("connectivity", "wifi", False)
             threading.Thread(target=connectivity.wifi_set_enabled, args=(False,), daemon=True).start()
 
+        if (state.screen == ui_state.SCREEN_PODCAST_ADD) != podcast_page_open:
+            podcast_page_open = not podcast_page_open
+            if podcast_page_open:
+                try:
+                    state.podcast_url = podcast_page.start()
+                    state.podcast_error = None if state.podcast_url else "Kein WLAN"
+                except OSError as e:
+                    state.podcast_error = str(e)
+            else:
+                podcast_page.stop()
+            dirty = True
+
+        # Not while the page is in use - the user may be adding a second one.
+        if state.sync_requested and (not podcast_page_open or screen_off) and worker.start_sync():
+            state.sync_requested = False
+            state.show_notice("Sync gestartet")
+            dirty = True
+
         if state.library_stale:
             state.library_stale = False
             state.reload_library()
@@ -776,6 +860,8 @@ def main():
         # real mpv player - otherwise audio keeps playing in the background with
         # the UI back on Home, since nothing else would ever call player.stop().
         playback.sync(state)
+        headset_buttons.status = ("Stopped" if state.now_playing is None
+                                  else "Playing" if state.now_playing.playing else "Paused")
         track_now = state.now_playing and (state.now_playing.current(), state.now_playing.playing)
         if track_now != last_track:  # e.g. next song while Home shows "Läuft gerade"
             last_track = track_now
@@ -790,24 +876,31 @@ def main():
             if apply_motion_features(state):
                 dirty = True
 
-        battery_poll_interval = (LOW_BATTERY_POLL_INTERVAL
-                                 if state.battery_pct is not None and state.battery_pct <= LOW_BATTERY_POLL_PCT
-                                 else BATTERY_POLL_INTERVAL)
-        if battery_gauge is not None and now - last_battery_poll >= battery_poll_interval:
+        if battery_gauge is not None and now - last_battery_poll >= BATTERY_POLL_INTERVAL:
             last_battery_poll = now
             try:
-                new_pct = round(battery_gauge.read_soc_pct())
+                soc = battery_gauge.read_soc_pct()
+                new_pct = round(soc)
                 new_vcell = battery_gauge.read_vcell()
             except OSError:
-                new_pct = state.battery_pct  # transient I2C hiccup - keep the last known value
+                soc, new_pct = None, state.battery_pct  # transient I2C hiccup - keep the last known value
                 new_vcell = None
 
             new_charging = False
             if charger is not None:
                 try:
-                    new_charging = charger.read_status() == "charging"
+                    charge_status = charger.read_status()
+                    new_charging = charge_status == "charging"
+                    on_battery = charge_status == "ready"  # "done" = still plugged in, not draining
                 except OSError:
                     new_charging = state.charging
+
+            if soc is not None:
+                try:
+                    gauge_reset = battery_gauge.take_reset()
+                except OSError:
+                    gauge_reset = False  # flag stays set, the next poll sees it
+                battery_history.update(soc, new_vcell, charge_status, gauge_reset, now)
 
             if low_battery.update(new_vcell, new_charging, now):
                 sink.push(ui_render.render_shutdown(state))
@@ -816,20 +909,18 @@ def main():
 
             if (new_charging and not state.charging
                     and settings.get("sync", "auto_sync_on_charge")
-                    and sync_youtube.is_account_linked()
+                    and (sync_youtube.is_account_linked() or podcasts.load())
                     and now - last_auto_sync >= AUTO_SYNC_COOLDOWN_S):
                 # Just plugged in - sync in the background, no screen change.
                 # A sync already running (manual) makes start_sync() a no-op;
                 # the idle-shutdown timer treats the running worker as busy.
                 last_auto_sync = now
                 print("Auto-Sync: Ladegeraet angesteckt", flush=True)
-                worker.start_sync()
-
-            if new_charging != state.charging and not new_charging:
-                # Just unplugged - drop the smoothed drain rate rather than let the
-                # next ETA_CALC_INTERVAL tick compute a rate spanning the charging
-                # period (would produce a nonsense first estimate).
-                eta_prev_soc, eta_prev_time, eta_smoothed_rate = None, None, None
+                if worker.start_sync():
+                    state.show_notice("Sync gestartet")
+                    wake_screen()
+                    last_activity = now
+                    dirty = True
 
             if new_pct != state.battery_pct or new_charging != state.charging:
                 state.battery_pct = new_pct
@@ -852,24 +943,12 @@ def main():
                 if state.status_ring_visible():
                     dirty = True
 
-        if not state.charging and battery_gauge is not None and now - last_eta_calc >= ETA_CALC_INTERVAL:
-            last_eta_calc = now
-            current_soc = state.battery_pct
-            if current_soc is not None:
-                if eta_prev_soc is not None:
-                    dt_min = (now - eta_prev_time) / 60.0
-                    if dt_min > 0:
-                        rate = max(0.0, (eta_prev_soc - current_soc) / dt_min)  # %/min, ignore noise/slight gain
-                        eta_smoothed_rate = rate if eta_smoothed_rate is None else (
-                            ETA_SMOOTHING * rate + (1 - ETA_SMOOTHING) * eta_smoothed_rate)
-                eta_prev_soc, eta_prev_time = current_soc, now
-
-            new_eta = current_soc / eta_smoothed_rate if (
-                eta_smoothed_rate and eta_smoothed_rate > 0.01 and current_soc is not None) else None
-            if new_eta != state.battery_eta_min:
-                state.battery_eta_min = new_eta
-                if state.status_ring_visible():
-                    dirty = True
+            if soc is not None:
+                new_eta = drain.update(soc, now, on_battery)
+                if new_eta != state.battery_eta_min:
+                    state.battery_eta_min = new_eta
+                    if state.status_ring_visible():
+                        dirty = True
 
         # StatusWorker (background thread) owns the actual nmcli/bluetoothctl polling -
         # this is just noticing when it changed something, so the ring redraws
@@ -917,7 +996,13 @@ def main():
             last_wifi_rescan = now
             wifi_worker.start_scan()
 
-        if (state.screen in (ui_state.SCREEN_SYNC_LOGIN, ui_state.SCREEN_SYNC_PROGRESS)
+        sync_row_visible = state.screen == ui_state.SCREEN_SETTINGS_DETAIL and state.settings_category == "sync"
+        sync_ended = sync_was_running and not state.sync_running
+        sync_was_running = state.sync_running
+        if sync_row_visible and sync_ended:
+            dirty = True
+        if ((state.screen in (ui_state.SCREEN_SYNC_LOGIN, ui_state.SCREEN_SYNC_PROGRESS)
+             or (sync_row_visible and state.sync_running))
                 and now - last_sync_redraw >= SYNC_REDRAW_INTERVAL):
             last_sync_redraw = now
             dirty = True
@@ -944,9 +1029,12 @@ def main():
 
         # The active design wants frames without input (Pixelhaus camera flight
         # between rooms) - False for every other design, and once it has landed.
-        if ui_render.animating(state) and now - last_anim_redraw >= ANIM_REDRAW_INTERVAL:
+        # One more frame after it ended, or the last overlay frame stays on screen.
+        animating = ui_render.animating(state)
+        if (animating and now - last_anim_redraw >= ANIM_REDRAW_INTERVAL) or (was_animating and not animating):
             last_anim_redraw = now
             dirty = True
+        was_animating = animating
 
         if dirty and not screen_off:
             render_start = time.monotonic()
@@ -966,3 +1054,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    _on_sigterm()  # main() only returns after triggering poweroff - don't race its SIGTERM

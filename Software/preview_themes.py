@@ -1,7 +1,7 @@
 """Contact sheet of every screen in every design - look at designs without the Pi.
 
     python3 preview_themes.py              # all designs -> previews/<design>.png
-    python3 preview_themes.py y2k bento    # just these
+    python3 preview_themes.py bento        # just this one
     python3 preview_themes.py --bench      # median render ms per design (run it on the Pi too)
 
 Each tile is one rendered 240x240 frame seen through the round bezel, so
